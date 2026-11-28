@@ -236,6 +236,31 @@ def record_alert(**f) -> int:
     )
 
 
+ALERT_FIELDS = ("article_id", "keyword_id", "keyword", "title", "price", "region",
+                "article_created_at", "detected_at", "sent_at", "lag_seconds", "photo",
+                "status", "error", "message_id")
+
+
+def export_alerts(limit: int = 1000) -> list[dict]:
+    """Newest alerts, for the state snapshot (the customer's 최근 발송 list must survive a deploy)."""
+    cols = ", ".join(ALERT_FIELDS)
+    return [dict(r) for r in rows(f"SELECT {cols} FROM alerts ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def restore_alerts(items: list[dict]) -> int:
+    """Re-insert snapshot alerts. Idempotent: an alert already present (same article and send time) is skipped."""
+    cols = ", ".join(ALERT_FIELDS)
+    marks = ",".join("?" * len(ALERT_FIELDS))
+    done = 0
+    for it in reversed(items):                       # oldest first keeps ids ascending
+        article, sent = it.get("article_id"), it.get("sent_at")
+        if article and row("SELECT 1 FROM alerts WHERE article_id=? AND sent_at IS ?", (article, sent)):
+            continue
+        execute(f"INSERT INTO alerts({cols}) VALUES({marks})", tuple(it.get(c) for c in ALERT_FIELDS))
+        done += 1
+    return done
+
+
 def update_alert(aid: int, **fields) -> None:
     allowed = {"sent_at", "lag_seconds", "photo", "status", "error", "message_id"}
     sets, args = [], []

@@ -51,11 +51,22 @@ class StateImportTests(unittest.TestCase):
     def test_imports_snapshot(self):
         payload = {"keywords": [{"keyword": "샤넬", "exclude": "케이스", "regions": "",
                                  "price_min": 100000, "price_max": None, "active": 1}],
-                   "seen": [], "kv": {}}
+                   "seen": [],
+                   "alerts": [{"article_id": "/kr/buy-sell/x/", "keyword": "샤넬",
+                               "title": "샤넬 클래식", "price": 1200000, "region": "역삼동",
+                               "article_created_at": "2026-11-29T00:00:00+00:00",
+                               "sent_at": "2026-11-29T00:02:00+00:00", "status": "sent",
+                               "lag_seconds": 120.0}],
+                   "kv": {}}
         r = self.client.post("/api/state/import", json=payload,
                              headers={"X-State-Token": "test-token"})
         self.assertEqual(r.status_code, 200, r.data)
         self.assertEqual(r.get_json()["keywords"], 1)
+        self.assertEqual(r.get_json()["alerts"], 1)
+        # Replaying the same snapshot must not duplicate the alert row.
+        r2 = self.client.post("/api/state/import", json=payload,
+                              headers={"X-State-Token": "test-token"})
+        self.assertEqual(r2.get_json()["alerts"], 0)
         from app import db
         rows = db.list_keywords()
         self.assertEqual(len(rows), 1)

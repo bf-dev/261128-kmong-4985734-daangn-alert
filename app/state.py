@@ -28,13 +28,14 @@ def export_state() -> dict[str, Any]:
     seen = [dict(r) for r in db.rows("SELECT * FROM seen ORDER BY seen_at DESC LIMIT 20000")]
     kv = {r["key"]: r["value"] for r in db.rows("SELECT * FROM kv")}
     return {
-        "version": 1,
+        "version": 2,
         "exported_at": db.iso(),
         "app": "daangn-keyword-alert",
         "customer_id": config.CUSTOMER_ID,
         "app_version": config.APP_VERSION,
         "keywords": keywords,
         "seen": seen,
+        "alerts": db.export_alerts(1000),
         "kv": kv,
     }
 
@@ -53,7 +54,7 @@ def save() -> None:
 
 def import_state(data: dict[str, Any], replace: bool = False) -> dict[str, int]:
     """Load a snapshot. replace=True wipes keywords first (a restore, not a merge)."""
-    out = {"keywords": 0, "seen": 0}
+    out = {"keywords": 0, "seen": 0, "alerts": 0}
     kws = data.get("keywords") or []
     if replace:
         db.execute("DELETE FROM keywords")
@@ -77,6 +78,7 @@ def import_state(data: dict[str, Any], replace: bool = False) -> dict[str, int]:
             continue
         db.mark_seen(s.get("article_id", ""), s.get("keyword_id"), s.get("keyword", ""), s.get("created_at", ""))
         out["seen"] += 1
+    out["alerts"] = db.restore_alerts(data.get("alerts") or [])
     for key, value in (data.get("kv") or {}).items():
         if key in ("admin_password_hash", "telegram_chat_id", "global_on"):
             db.kv_set(key, str(value))
