@@ -32,6 +32,11 @@ SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
 # Polling
 POLL_INTERVAL = _int("POLL_INTERVAL_SEC", 22)      # seconds between cycles (~ per keyword)
 FETCH_WORKERS = _int("FETCH_WORKERS", 8)           # parallel keyword requests per cycle
+# Each keyword is searched with its own text plus these suffixes. Daangn returns one ranked
+# window of ~270 listings per query and ignores every filter/sort/page parameter, so a listing
+# that ranks low is simply absent; a narrower query ("샤넬 가방") ranks the same listing high in
+# its own window. Measured 2026-11-28: "샤넬" and "샤넬 가방" share only 49 of ~270 ids.
+QUERY_SUFFIXES = [x.strip() for x in os.environ.get("QUERY_SUFFIXES", "가방,지갑").split(",") if x.strip()]
 FETCH_TIMEOUT = _int("FETCH_TIMEOUT_SEC", 15)
 ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings older than this
 SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)

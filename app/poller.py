@@ -106,24 +106,36 @@ def run_cycle() -> dict[str, Any]:
         STATE.last_cycle_ms = int((time.time() - started) * 1000)
         return summary
 
-    futures = {kw["id"]: pool().submit(daangn.fetch_articles, kw["keyword"]) for kw in keywords}
-    results: list[tuple[Any, list[dict[str, Any]] | Exception]] = []
+    # One keyword -> several queries: the keyword itself plus QUERY_SUFFIXES variants. Each is a
+    # separate ranked window on Daangn's side, so the union sees far more of the index; a fresh
+    # listing only has to rank inside one of them.
+    jobs: list[tuple[Any, str]] = []
     for kw in keywords:
-        fut = futures[kw["id"]]
+        jobs.append((kw, kw["keyword"]))
+        for suffix in config.QUERY_SUFFIXES:
+            jobs.append((kw, f'{kw["keyword"]} {suffix}'))
+    futures = [pool().submit(daangn.fetch_articles, query) for _kw, query in jobs]
+    merged: dict[int, list[dict[str, Any]]] = {kw["id"]: [] for kw in keywords}
+    errors: dict[int, Exception] = {}
+    for (kw, query), fut in zip(jobs, futures):
         try:
-            results.append((kw, fut.result(timeout=config.FETCH_TIMEOUT + 20)))
+            merged[kw["id"]].extend(fut.result(timeout=config.FETCH_TIMEOUT + 20))
         except daangn.SchemaError as exc:
-            results.append((kw, exc))
+            errors[kw["id"]] = exc
             summary["schema_errors"] += 1
             STATE.last_error = f"schema: {str(exc)[:200]}"
         except Exception as exc:  # LoaderError, timeout, anything
-            results.append((kw, exc))
             summary["fetch_errors"] += 1
+            errors.setdefault(kw["id"], exc)
+    results: list[tuple[Any, list[dict[str, Any]] | Exception]] = []
+    for kw in keywords:
+        rows = merged[kw["id"]]
+        results.append((kw, rows if rows else errors.get(kw["id"], [])))
 
     summary["keywords"] = len(keywords)
-    if summary["fetch_errors"] == len(keywords):
+    if summary["fetch_errors"] == len(jobs):
         STATE.failed_cycles += 1
-        STATE.last_error = f"all {len(keywords)} keyword requests failed"
+        STATE.last_error = f"all {len(jobs)} search requests failed"
         STATE.last_error_at = db.iso()
     else:
         STATE.failed_cycles = 0
