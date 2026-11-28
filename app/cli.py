@@ -161,7 +161,11 @@ def cmd_state_export(a):
 
 
 def cmd_state_import(a):
-    data = json.loads(open(a.src, encoding="utf-8").read())
+    if a.src == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = open(a.src, encoding="utf-8").read()
+    data = json.loads(raw)
     out = state.import_state(data, replace=a.replace)
     print(json.dumps(out, ensure_ascii=False))
     return 0

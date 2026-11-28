@@ -25,6 +25,8 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
+# Deploy-time state restore (scripts/safe-deploy.sh). Empty = endpoint off.
+STATE_IMPORT_TOKEN = os.environ.get("STATE_IMPORT_TOKEN", "").strip()
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
 
 # Polling

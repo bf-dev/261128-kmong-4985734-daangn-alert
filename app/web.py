@@ -17,7 +17,7 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=config.PUBLIC_URL.startswith("https"),
     PERMANENT_SESSION_LIFETIME=timedelta(days=30),
-    MAX_CONTENT_LENGTH=256 * 1024,
+    MAX_CONTENT_LENGTH=24 * 1024 * 1024,  # state import carries the snapshot
 )
 
 PRICE_PRESETS = [
@@ -399,6 +399,27 @@ def api_status():
         "telegram_ok": st.telegram_ok,
         "telegram_error": st.telegram_error,
     })
+
+
+@app.post("/api/state/import")
+def api_state_import():
+    """Restore a state snapshot after a redeploy.
+
+    /app/data is not a persistent volume, so a new container starts with an empty DB.
+    scripts/safe-deploy.sh exports the snapshot from the old container (CLI, text JSON)
+    and POSTs it here. Guarded by STATE_IMPORT_TOKEN; with no token the route does not exist.
+    """
+    token = config.STATE_IMPORT_TOKEN
+    if not token:
+        abort(404)
+    if not secrets.compare_digest(request.headers.get("X-State-Token", ""), token):
+        abort(403)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or "keywords" not in data:
+        return jsonify({"error": "not a state snapshot"}), 400
+    out = state.import_state(data, replace=True)
+    out["ok"] = True
+    return jsonify(out)
 
 
 @app.get("/robots.txt")

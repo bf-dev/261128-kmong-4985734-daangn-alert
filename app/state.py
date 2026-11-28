@@ -2,9 +2,9 @@
 
 This service runs as a Coolify app, so /app/data is not a persistent volume (mounts
 on the server are operator-only). Every keyword change writes a JSON snapshot next to
-the database, the snapshot is uploaded to the Artifacts API periodically, and
-`scripts/safe-deploy.sh` copies the whole data dir into the new container before it
-starts serving. The snapshot is also what `state-import` takes to rebuild from scratch.
+the database and uploads a copy to the Artifacts API every 30 min. After a redeploy,
+`scripts/safe-deploy.sh` exports the snapshot from the old container and POSTs it back to
+`/api/state/import`; the same snapshot is what the `state-import` CLI takes.
 """
 import json
 import os

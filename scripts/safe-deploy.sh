@@ -1,43 +1,48 @@
 #!/usr/bin/env bash
-# Deploy this app to ubuntu@server WITHOUT losing the customer's keywords.
+# Deploy this app to ubuntu@server WITHOUT losing the customer's keywords and seen set.
 #
-# The app runs as a Coolify app, and /app/data is not a persistent volume (mounts on the
-# server are operator-only). So every deploy carries the SQLite database across:
+# /app/data is not a persistent volume (mounts on the server are operator-only), so a new
+# container starts with an empty database. This script carries the state across as TEXT JSON:
 #
-#   1. dump the live DB out of the running container (SQLite online backup API);
+#   1. CLI state-export out of the running container (stdout is plain UTF-8 JSON);
 #   2. push the repo (Coolify builds GitHub main) and deploy;
-#   3. wait for the new container, copy the dump back in, restore, restart;
-#   4. verify keyword/seen counts match.
+#   3. wait for the new container to be healthy;
+#   4. POST the snapshot to /api/state/import (token guarded, X-State-Token header);
+#   5. verify the keyword count.
 #
-# The Coolify env has SEED_DEFAULTS=0, so a fresh container with an empty DB sends
-# nothing at all until step 3 finishes (no duplicate alerts during the swap).
+# Never copy the SQLite file through the server gate: it has no stdin, no shell redirects and
+# corrupts binary (a DB dump came back as garbage and restored an empty DB on 2026-11-28).
 #
-# usage: scripts/safe-deploy.sh [--project DIR]
+# The Coolify env has SEED_DEFAULTS=0, so a fresh container with an empty DB sends nothing
+# until step 4 finishes: no duplicate alerts during the swap.
+#
+# usage: scripts/safe-deploy.sh
 set -euo pipefail
 
 PROJECT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 APP=kmong-4985734-daangn-alert
+URL=https://daangn-alert.neoworks.us
 GATE=${SERVER_GATE:-server-gate}
 NW=${NW_DEPLOY:-$HOME/workspace/scripts/nw-deploy/nw-deploy}
 WORK=${WORK_DIR:-/tmp/kmong-work/4985734-daangn-alert}
+ENVFILE=${ENVFILE:-$WORK/env.coolify}
+TOKENFILE=${TOKENFILE:-$HOME/.config/daangn-4985734/state-token}
 mkdir -p "$WORK"
-BACKUP="$WORK/alert-$(date +%Y%m%dT%H%M%S).db"
+STATE="$WORK/state-$(date +%Y%m%dT%H%M%S).json"
 
 S() { ssh -o BatchMode=yes "$GATE" "$@"; }
 say() { printf '\n== %s\n' "$*"; }
 
 say "1/6 current state"
-CURRENT=$(S exec "$APP" python -m app.cli db-info 2>/dev/null || echo '{}')
-echo "$CURRENT" | head -c 600; echo
+S exec "$APP" python -m app.cli db-info 2>/dev/null | head -c 200 || echo "(no live container)"
+echo
 
-say "1/6 dump the live database"
-if S exec "$APP" python -m app.cli backup --out /tmp/deploy-backup.db >/dev/null 2>&1; then
-  S exec "$APP" cat /tmp/deploy-backup.db > "$BACKUP"
-  S exec "$APP" rm -f /tmp/deploy-backup.db || true
-  echo "backup: $BACKUP ($(stat -c%s "$BACKUP") bytes)"
+say "1/6 export state"
+if S exec "$APP" python -m app.cli state-export > "$STATE" 2>/dev/null && grep -q '"keywords"' "$STATE"; then
+  echo "state: $STATE ($(stat -c%s "$STATE") bytes, $(python3 -c "import json;print(len(json.load(open('$STATE'))['keywords']))") keywords)"
 else
-  echo "no live database (first deploy?)"
-  BACKUP=
+  echo "no live state (first deploy?)"
+  STATE=
 fi
 
 say "2/6 push main (Coolify builds origin/main)"
@@ -49,31 +54,32 @@ fi
 git -C "$PROJECT_DIR" push -q origin main
 echo "pushed $(git -C "$PROJECT_DIR" rev-parse --short HEAD)"
 
+say "2/6 make sure the import token is in the Coolify env"
+[ -s "$TOKENFILE" ] || { echo "missing $TOKENFILE" >&2; exit 1; }
+TOKEN=$(cat "$TOKENFILE")
+[ -f "$ENVFILE" ] || { echo "missing env file $ENVFILE" >&2; exit 1; }
+if ! grep -q '^STATE_IMPORT_TOKEN=' "$ENVFILE"; then
+  umask 077; printf 'STATE_IMPORT_TOKEN=%s\n' "$TOKEN" >> "$ENVFILE"
+fi
+"$NW" env "$APP" --file "$ENVFILE" --runtime-only >/dev/null && echo "env applied"
+
 say "3/6 deploy"
-"$NW" deploy "$APP" --timeout 900 | tail -20
+"$NW" deploy "$APP" --timeout 900 | tail -8
 
 say "4/6 wait for the new container"
-for i in $(seq 1 60); do
-  if S inspect-status "$APP" 2>/dev/null | grep -q "healthy running"; then break; fi
+for _ in $(seq 1 60); do
+  S inspect-status "$APP" 2>/dev/null | grep -q "healthy" && break
   sleep 5
 done
 S inspect-status "$APP" || true
 
-if [ -n "${BACKUP:-}" ]; then
-  say "5/6 restore the database"
-  S exec "$APP" sh -c 'cat > /tmp/deploy-restore.db' < "$BACKUP"
-  S exec "$APP" python -m app.cli restore --src /tmp/deploy-restore.db
-  S exec "$APP" rm -f /tmp/deploy-restore.db || true
-  S restart "$APP"
-  sleep 8
-else
-  say "5/6 first deploy: seeding the default keywords"
-  S exec "$APP" python -m app.cli seed || true
-  S restart "$APP"
-  sleep 8
+say "5/6 import state"
+if [ -n "${STATE:-}" ]; then
+  curl -fsS --max-time 60 -X POST "$URL/api/state/import" \
+    -H "X-State-Token: $TOKEN" -H "Content-Type: application/json" \
+    --data-binary "@$STATE"; echo
 fi
 
 say "6/6 verify"
-S exec "$APP" python -m app.cli db-info
-curl -fsS "https://daangn-alert.neoworks.us/healthz" || curl -fsS "http://100.80.6.63:8839/healthz"
-echo
+S exec "$APP" python -m app.cli db-info | python3 -c "import json,sys;d=json.load(sys.stdin);print('keywords',len(d['keywords']),'seen',d['seen'],'alerts',d['alerts'])"
+curl -fsS "$URL/healthz" | head -c 240; echo
