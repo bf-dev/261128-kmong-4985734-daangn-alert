@@ -1,0 +1,9 @@
+.git
+__pycache__
+*.pyc
+.venv
+data
+out
+evidence
+*.md
+.env

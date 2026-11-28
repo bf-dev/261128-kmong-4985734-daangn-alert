@@ -1,0 +1,17 @@
+# Reference / local run. In production the app runs as a Coolify app built from this repo
+# (Dockerfile), with a named volume for /app/data. See DEPLOYMENT.md.
+services:
+  app:
+    build: .
+    container_name: daangn-keyword-alert
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8839:8080"
+    volumes:
+      - daangn-data:/app/data
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+volumes:
+  daangn-data:

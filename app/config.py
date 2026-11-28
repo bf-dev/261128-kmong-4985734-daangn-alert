@@ -1,0 +1,54 @@
+"""Environment and constants for the 당근 keyword alert bot."""
+import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = BASE_DIR.parent
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(str(os.environ.get(name, default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
+DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
+
+CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
+APP_VERSION = os.environ.get("APP_VERSION", "1.0.0")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
+ADMIN_PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
+
+# Polling
+POLL_INTERVAL = _int("POLL_INTERVAL_SEC", 22)      # seconds between cycles (~ per keyword)
+FETCH_WORKERS = _int("FETCH_WORKERS", 8)           # parallel keyword requests per cycle
+FETCH_TIMEOUT = _int("FETCH_TIMEOUT_SEC", 15)
+ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings older than this
+SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)
+
+# Watchdog thresholds
+STALL_MINUTES = _int("STALL_MINUTES", 90)          # no fresh listing at all across keywords
+EMPTY_MINUTES = _int("EMPTY_MINUTES", 15)          # every request returning zero articles
+FAILED_CYCLES = _int("FAILED_CYCLES", 3)           # consecutive all-failed cycles
+INCIDENT_REPEAT_MIN = _int("INCIDENT_REPEAT_MIN", 30)
+
+# Artifacts API
+ARTIFACTS_URL = os.environ.get("ARTIFACTS_URL", "https://works.insu.ng/works/api")
+ARTIFACTS_ENABLED = os.environ.get("ARTIFACTS_ENABLED", "1") not in ("0", "false", "no")
+SUMMARY_MINUTES = _int("SUMMARY_MINUTES", 30)      # periodic log upload
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+SEARCH_URL = "https://www.daangn.com/kr/search/buy-sell/"
+SEARCH_DATA_ROUTE = "routes/_buy-sell-shell"
+DAANGN_ORIGIN = "https://www.daangn.com"

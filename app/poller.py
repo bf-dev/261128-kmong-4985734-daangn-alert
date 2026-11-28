@@ -1,0 +1,327 @@
+"""The polling loop and the watchdog.
+
+One cycle every POLL_INTERVAL seconds: every active keyword is fetched in parallel
+(bounded pool), fresh unseen listings that pass the keyword's filters are sent to
+Telegram, and the watchdog judges the cycle. Alerting rules:
+
+  * an article is alerted only when its id was never alerted before (7-day seen set
+    in SQLite), and its createdAt is within ALERT_MAX_AGE_MIN minutes;
+  * filters (제외어 / 지역 / 가격) are applied before the id is recorded, so a
+    listing rejected by one keyword can still match another;
+  * an id is recorded as seen only after a successful send, so a failed send is
+    retried on the next cycle instead of being lost.
+"""
+import os
+import random
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import requests
+
+from . import artifacts, config, daangn, db, telegram
+
+KST = timezone(timedelta(hours=9))
+_pool: ThreadPoolExecutor | None = None
+_stop = threading.Event()
+_send_fail_streak = 0
+_attempts: dict[str, int] = {}
+_device_lock = threading.Lock()
+
+
+class State:
+    def __init__(self) -> None:
+        self.started_at = db.iso()
+        self.last_cycle_at: str | None = None
+        self.last_cycle_ms: int = 0
+        self.last_error: str | None = None
+        self.last_error_at: str | None = None
+        self.failed_cycles: int = 0
+        self.cycles: int = 0
+        self.last_fresh_at: str | None = None      # last time a fresh listing was in a result set
+        self.last_article_at: str | None = None    # last time any article was returned
+        self.last_alert_at: str | None = None
+        self.alerts_total: int = 0
+        self.alerts_cycle: int = 0
+        self.keywords_polled: int = 0
+        self.fetch_errors: int = 0
+        self.schema_errors: int = 0
+        self.telegram_ok: bool | None = None
+        self.telegram_error: str | None = None
+        self.empty_since: str | None = None
+        self.bot_username: str | None = None
+
+
+STATE = State()
+
+
+def _iso_between(ts: str | None, minutes: int) -> bool:
+    """True when ts is older than `minutes` (or missing)."""
+    if not ts:
+        return True
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return True
+    return datetime.now(timezone.utc) - dt > timedelta(minutes=minutes)
+
+
+def pool() -> ThreadPoolExecutor:
+    global _pool
+    if _pool is None:
+        _pool = ThreadPoolExecutor(max_workers=max(2, config.FETCH_WORKERS), thread_name_prefix="fetch")
+    return _pool
+
+
+def global_enabled() -> bool:
+    return db.kv_get("global_on", "1") == "1"
+
+
+def set_global(on: bool) -> None:
+    db.kv_set("global_on", "1" if on else "0")
+
+
+def chat_id() -> str:
+    return db.kv_get("telegram_chat_id", "") or config.TELEGRAM_CHAT_ID
+
+
+# --- one cycle -----------------------------------------------------------
+
+def run_cycle() -> dict[str, Any]:
+    started = time.time()
+    STATE.cycles += 1
+    STATE.alerts_cycle = 0
+    summary: dict[str, Any] = {"alerts": 0, "keywords": 0, "fetch_errors": 0, "schema_errors": 0}
+
+    if not global_enabled():
+        STATE.last_cycle_at = db.iso()
+        return summary
+
+    keywords = db.list_keywords(active_only=True)
+    STATE.keywords_polled = len(keywords)
+    if not keywords:
+        STATE.last_cycle_at = db.iso()
+        STATE.last_cycle_ms = int((time.time() - started) * 1000)
+        return summary
+
+    futures = {kw["id"]: pool().submit(daangn.fetch_articles, kw["keyword"]) for kw in keywords}
+    results: list[tuple[Any, list[dict[str, Any]] | Exception]] = []
+    for kw in keywords:
+        fut = futures[kw["id"]]
+        try:
+            results.append((kw, fut.result(timeout=config.FETCH_TIMEOUT + 20)))
+        except daangn.SchemaError as exc:
+            results.append((kw, exc))
+            summary["schema_errors"] += 1
+        except Exception as exc:  # LoaderError, timeout, anything
+            results.append((kw, exc))
+            summary["fetch_errors"] += 1
+
+    summary["keywords"] = len(keywords)
+    if summary["fetch_errors"] == len(keywords):
+        STATE.failed_cycles += 1
+        STATE.last_error = f"all {len(keywords)} keyword requests failed"
+        STATE.last_error_at = db.iso()
+    else:
+        STATE.failed_cycles = 0
+        STATE.last_error = None
+
+    now = datetime.now(timezone.utc)
+    send_blocked = False
+    candidates: list[tuple[Any, dict[str, Any]]] = []
+
+    for kw, res in results:
+        if isinstance(res, Exception):
+            continue
+        if res:
+            STATE.last_article_at = db.iso()
+            if any(daangn.fresh(a, config.ALERT_MAX_AGE_MIN, now) for a in res):
+                STATE.last_fresh_at = db.iso()
+        for article in res:
+            if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN, now):
+                continue
+            if db.is_seen(article["id"]):
+                continue
+            ok, _reason = daangn.matches(kw["exclude"], kw["regions"], kw["price_min"], kw["price_max"], article)
+            if not ok:
+                continue
+            candidates.append((kw, article))
+
+    # Newest first: when the window holds a backlog, the freshest post wins the send budget.
+    candidates.sort(key=lambda c: c[1].get("created_dt") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+
+    for kw, article in candidates:
+        if send_blocked:
+            break
+        aid = article["id"]
+        with _device_lock:
+            if _attempts.get(aid, 0) >= 5:
+                continue
+        try:
+            result = telegram.send_alert(article, kw["keyword"], chat_id=chat_id())
+        except Exception as exc:
+            _send_fail_streak += 1
+            STATE.telegram_ok = False
+            STATE.telegram_error = str(exc)[:300]
+            db.bump_stat(_today(), "errors")
+            with _device_lock:
+                _attempts[aid] = _attempts.get(aid, 0) + 1
+            db.record_alert(article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
+                            title=article["title"], price=article.get("price"), region=article.get("region"),
+                            article_created_at=article.get("created_at"), detected_at=db.iso(),
+                            status="error", error=str(exc)[:500])
+            # A dead token must not spin through every keyword every cycle.
+            if _send_fail_streak >= 2:
+                send_blocked = True
+            continue
+
+        _send_fail_streak = 0
+        STATE.telegram_ok = True
+        STATE.telegram_error = None
+        detected_at: datetime = result.get("detected_at") or now
+        created_dt: datetime | None = article.get("created_dt")
+        lag = (detected_at - created_dt).total_seconds() if created_dt else None
+        sent_at = datetime.now(timezone.utc)
+        db.mark_seen(aid, kw["id"], kw["keyword"], article.get("created_at") or "")
+        db.bump_send_count(kw["id"])
+        db.bump_stat(_today(), "sent")
+        db.record_alert(article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
+                        title=article["title"], price=article.get("price"), region=article.get("region"),
+                        article_created_at=article.get("created_at"), detected_at=detected_at.isoformat(timespec="seconds"),
+                        sent_at=sent_at.isoformat(timespec="seconds"), lag_seconds=lag,
+                        photo=1 if result.get("photo") else 0, status="sent",
+                        message_id=result.get("message_id"))
+        STATE.alerts_total += 1
+        STATE.alerts_cycle += 1
+        STATE.last_alert_at = db.iso()
+        summary["alerts"] += 1
+
+    summary["schema_errors"] = summary["schema_errors"] or 0
+    STATE.schema_errors = summary["schema_errors"]
+    STATE.fetch_errors = summary["fetch_errors"]
+    STATE.last_cycle_at = db.iso()
+    STATE.last_cycle_ms = int((time.time() - started) * 1000)
+    evaluate_watchdog(summary)
+    return summary
+
+
+def _today() -> str:
+    return datetime.now(KST).strftime("%Y-%m-%d")
+
+
+# --- watchdog ------------------------------------------------------------
+
+def _ops_alert(text: str) -> None:
+    """Optional direct line to Neoworks. The Artifacts upload is the primary channel."""
+    token = os.environ.get("OPS_TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.environ.get("OPS_TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat:
+        return
+    try:
+        requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                      data={"chat_id": chat, "text": text[:3500]}, timeout=10)
+    except requests.RequestException:
+        pass
+
+
+def raise_incident(kind: str, detail: str) -> None:
+    last = db.last_incident(kind)
+    if last and not _iso_between(last["ts"], config.INCIDENT_REPEAT_MIN):
+        return  # already reported for this window
+    iid = db.add_incident(kind, detail)
+    text = (f"[당근 알림 watchdog] {kind}\n"
+            f"customer={config.CUSTOMER_ID} app={config.APP_VERSION} host={STATE.bot_username or '-'}\n"
+            f"{detail}\n"
+            f"keywords={STATE.keywords_polled} cycles={STATE.cycles} "
+            f"last_cycle={STATE.last_cycle_at} last_fresh={STATE.last_fresh_at} "
+            f"last_alert={STATE.last_alert_at} errors={STATE.fetch_errors}/{STATE.schema_errors}")
+    artifacts.report("daangn-alert-watchdog", text)
+    _ops_alert(text.replace("[당근 알림 watchdog]", "[당근 알림 봇 점검 필요]"))
+    db.mark_incident_reported(iid)
+
+
+def evaluate_watchdog(summary: dict[str, Any]) -> None:
+    if STATE.failed_cycles >= config.FAILED_CYCLES:
+        raise_incident("all_requests_failing",
+                       f"{STATE.failed_cycles} consecutive cycles failed. last error: {STATE.last_error}")
+
+    if summary.get("schema_errors"):
+        raise_incident("schema_error",
+                       f"{summary['schema_errors']} keyword responses did not look like the search payload; "
+                       f"last error: {STATE.last_error or 'see logs'}. The site probably changed.")
+
+    if _send_fail_streak >= 5:
+        raise_incident("telegram_failing",
+                       f"{_send_fail_streak} consecutive Telegram sends failed. last error: {STATE.telegram_error}")
+
+    # Every request succeeded but returned nothing at all.
+    if (STATE.keywords_polled and not summary["fetch_errors"] and STATE.last_article_at
+            and _iso_between(STATE.last_article_at, config.EMPTY_MINUTES)):
+        raise_incident("empty_results",
+                       f"no articles returned by any keyword for more than {config.EMPTY_MINUTES} minutes")
+
+    # Requests work, articles flow, but nothing fresh: the feed or our window is broken.
+    if (STATE.keywords_polled and STATE.last_fresh_at
+            and _iso_between(STATE.last_fresh_at, config.STALL_MINUTES)):
+        raise_incident("no_fresh_articles",
+                       f"no listing newer than {config.ALERT_MAX_AGE_MIN} min seen across "
+                       f"{STATE.keywords_polled} keywords for over {config.STALL_MINUTES} minutes")
+
+
+# --- loop ----------------------------------------------------------------
+
+def summary_text() -> str:
+    return artifacts.diagnostics() + "\n" + (
+        f"cycles={STATE.cycles} keywords={STATE.keywords_polled} alerts_total={STATE.alerts_total} "
+        f"last_cycle={STATE.last_cycle_at} ({STATE.last_cycle_ms} ms) "
+        f"last_fresh={STATE.last_fresh_at} last_alert={STATE.last_alert_at} "
+        f"fetch_errors={STATE.fetch_errors} schema_errors={STATE.schema_errors} "
+        f"telegram_ok={STATE.telegram_ok} telegram_error={STATE.telegram_error} "
+        f"failed_cycles={STATE.failed_cycles} global_on={db.kv_get('global_on', '1')}"
+    )
+
+
+def run_forever() -> None:
+    last_prune = 0.0
+    last_summary = 0.0
+    # First cycle right away, then on the interval.
+    while not _stop.is_set():
+        try:
+            run_cycle()
+        except Exception as exc:  # never let the loop die
+            STATE.last_error = f"cycle crashed: {exc.__class__.__name__}: {exc}"
+            STATE.last_error_at = db.iso()
+        now = time.time()
+        if now - last_prune > 3600:
+            try:
+                db.prune_seen()
+            except Exception:
+                pass
+            last_prune = now
+        if now - last_summary > config.SUMMARY_MINUTES * 60:
+            try:
+                artifacts.report("daangn-alert-log", summary_text())
+            except Exception:
+                pass
+            last_summary = now
+        delay = config.POLL_INTERVAL + random.uniform(-3, 4)
+        _stop.wait(max(5, delay))
+
+
+def start_background() -> None:
+    artifacts.start()
+    try:
+        me = telegram.get_me()
+        STATE.bot_username = me.get("username")
+        telegram.set_commands()
+    except Exception as exc:
+        STATE.telegram_ok = False
+        STATE.telegram_error = f"getMe: {exc}"
+    artifacts.report("daangn-alert-log", "boot\n" + summary_text())
+    threading.Thread(target=run_forever, name="poller", daemon=True).start()
+
+
+def stop() -> None:
+    _stop.set()

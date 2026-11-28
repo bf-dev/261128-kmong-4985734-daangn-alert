@@ -1,0 +1,258 @@
+"""SQLite storage. One connection guarded by a lock: the poller, watchdog and web
+requests all live in one gunicorn worker process (threads), which keeps this simple
+and safe for the traffic this bot sees."""
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterable
+
+from . import config
+
+KST = timezone(timedelta(hours=9))
+_lock = threading.RLock()
+_conn: sqlite3.Connection | None = None
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS keywords (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    keyword      TEXT NOT NULL,
+    exclude      TEXT NOT NULL DEFAULT '',
+    regions      TEXT NOT NULL DEFAULT '',
+    price_min    INTEGER,
+    price_max    INTEGER,
+    active       INTEGER NOT NULL DEFAULT 1,
+    created_at   TEXT NOT NULL,
+    send_count   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS seen (
+    article_id   TEXT PRIMARY KEY,
+    keyword_id   INTEGER,
+    keyword      TEXT,
+    created_at   TEXT,
+    seen_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_seen_at ON seen(seen_at);
+CREATE TABLE IF NOT EXISTS alerts (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    article_id         TEXT,
+    keyword_id         INTEGER,
+    keyword            TEXT,
+    title              TEXT,
+    price              INTEGER,
+    region             TEXT,
+    article_created_at TEXT,
+    detected_at        TEXT,
+    sent_at            TEXT,
+    lag_seconds        REAL,
+    photo              INTEGER DEFAULT 0,
+    status             TEXT,
+    error              TEXT,
+    message_id         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_sent ON alerts(sent_at);
+CREATE TABLE IF NOT EXISTS kv (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE TABLE IF NOT EXISTS incidents (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    detail      TEXT NOT NULL,
+    reported_at TEXT
+);
+CREATE TABLE IF NOT EXISTS stats (
+    day        TEXT PRIMARY KEY,
+    sent       INTEGER NOT NULL DEFAULT 0,
+    errors     INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime | None = None) -> str:
+    dt = dt or utcnow()
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def kst(dt: datetime) -> datetime:
+    return dt.astimezone(KST)
+
+
+def connect() -> sqlite3.Connection:
+    global _conn
+    if _conn is None:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _conn = sqlite3.connect(str(config.DB_PATH), check_same_thread=False, timeout=30)
+        _conn.row_factory = sqlite3.Row
+        _conn.executescript(SCHEMA)
+        _conn.execute("PRAGMA journal_mode=WAL")
+        _conn.execute("PRAGMA synchronous=NORMAL")
+        _conn.commit()
+    return _conn
+
+
+@contextmanager
+def tx():
+    conn = connect()
+    with _lock:
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def rows(sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:
+    with _lock:
+        return list(connect().execute(sql, tuple(args)).fetchall())
+
+
+def row(sql: str, args: Iterable[Any] = ()) -> sqlite3.Row | None:
+    with _lock:
+        return connect().execute(sql, tuple(args)).fetchone()
+
+
+def execute(sql: str, args: Iterable[Any] = ()) -> int:
+    with tx() as conn:
+        cur = conn.execute(sql, tuple(args))
+        return cur.lastrowid or cur.rowcount
+
+
+# --- keywords ------------------------------------------------------------
+
+def list_keywords(active_only: bool = False) -> list[sqlite3.Row]:
+    sql = "SELECT * FROM keywords"
+    if active_only:
+        sql += " WHERE active=1"
+    return rows(sql + " ORDER BY id ASC")
+
+
+def get_keyword(kid: int) -> sqlite3.Row | None:
+    return row("SELECT * FROM keywords WHERE id=?", (kid,))
+
+
+def add_keyword(keyword: str, exclude: str = "", regions: str = "",
+                price_min: int | None = None, price_max: int | None = None) -> int:
+    return execute(
+        "INSERT INTO keywords(keyword, exclude, regions, price_min, price_max, active, created_at, send_count) "
+        "VALUES(?,?,?,?,?,1,?,0)",
+        (keyword, exclude, regions, price_min, price_max, iso()),
+    )
+
+
+def update_keyword(kid: int, **fields) -> None:
+    allowed = {"keyword", "exclude", "regions", "price_min", "price_max", "active"}
+    sets, args = [], []
+    for k, v in fields.items():
+        if k in allowed:
+            sets.append(f"{k}=?")
+            args.append(v)
+    if not sets:
+        return
+    args.append(kid)
+    execute(f"UPDATE keywords SET {', '.join(sets)} WHERE id=?", args)
+
+
+def delete_keyword(kid: int) -> None:
+    execute("DELETE FROM keywords WHERE id=?", (kid,))
+
+
+def bump_send_count(kid: int) -> None:
+    execute("UPDATE keywords SET send_count=send_count+1 WHERE id=?", (kid,))
+
+
+# --- seen / alerts -------------------------------------------------------
+
+def is_seen(article_id: str) -> bool:
+    return row("SELECT 1 FROM seen WHERE article_id=?", (article_id,)) is not None
+
+
+def mark_seen(article_id: str, keyword_id: int | None, keyword: str, created_at: str) -> None:
+    execute(
+        "INSERT OR IGNORE INTO seen(article_id, keyword_id, keyword, created_at, seen_at) VALUES(?,?,?,?,?)",
+        (article_id, keyword_id, keyword, created_at, iso()),
+    )
+
+
+def prune_seen() -> None:
+    cutoff = iso(utcnow() - timedelta(days=config.SEEN_RETENTION_DAYS))
+    execute("DELETE FROM seen WHERE seen_at < ?", (cutoff,))
+
+
+def record_alert(**f) -> int:
+    return execute(
+        "INSERT INTO alerts(article_id, keyword_id, keyword, title, price, region, article_created_at,"
+        " detected_at, sent_at, lag_seconds, photo, status, error, message_id)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (f.get("article_id"), f.get("keyword_id"), f.get("keyword"), f.get("title"), f.get("price"),
+         f.get("region"), f.get("article_created_at"), f.get("detected_at"), f.get("sent_at"),
+         f.get("lag_seconds"), f.get("photo", 0), f.get("status", "pending"), f.get("error"),
+         f.get("message_id")),
+    )
+
+
+def update_alert(aid: int, **fields) -> None:
+    allowed = {"sent_at", "lag_seconds", "photo", "status", "error", "message_id"}
+    sets, args = [], []
+    for k, v in fields.items():
+        if k in allowed:
+            sets.append(f"{k}=?")
+            args.append(v)
+    if not sets:
+        return
+    args.append(aid)
+    execute(f"UPDATE alerts SET {', '.join(sets)} WHERE id=?", args)
+
+
+def recent_alerts(limit: int = 20) -> list[sqlite3.Row]:
+    return rows("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,))
+
+
+def stats_for_day(day: str) -> sqlite3.Row | None:
+    return row("SELECT * FROM stats WHERE day=?", (day,))
+
+
+def bump_stat(day: str, field: str, n: int = 1) -> None:
+    assert field in ("sent", "errors")
+    execute(f"INSERT INTO stats(day, sent, errors) VALUES(?,0,0) ON CONFLICT(day) DO NOTHING", (day,))
+    execute(f"UPDATE stats SET {field}={field}+? WHERE day=?", (n, day))
+
+
+def alerts_since(ts_iso: str) -> list[sqlite3.Row]:
+    return rows("SELECT * FROM alerts WHERE sent_at >= ? ORDER BY id ASC", (ts_iso,))
+
+
+# --- kv ------------------------------------------------------------------
+
+def kv_get(key: str, default: str | None = None) -> str | None:
+    r = row("SELECT value FROM kv WHERE key=?", (key,))
+    return r["value"] if r else default
+
+
+def kv_set(key: str, value: str) -> None:
+    execute("INSERT INTO kv(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value))
+
+
+def kv_del(key: str) -> None:
+    execute("DELETE FROM kv WHERE key=?", (key,))
+
+
+# --- incidents -----------------------------------------------------------
+
+def add_incident(kind: str, detail: str) -> int:
+    return execute("INSERT INTO incidents(ts, kind, detail) VALUES(?,?,?)", (iso(), kind, detail))
+
+
+def mark_incident_reported(iid: int) -> None:
+    execute("UPDATE incidents SET reported_at=? WHERE id=?", (iso(), iid))
+
+
+def last_incident(kind: str) -> sqlite3.Row | None:
+    return row("SELECT * FROM incidents WHERE kind=? ORDER BY id DESC LIMIT 1", (kind,))

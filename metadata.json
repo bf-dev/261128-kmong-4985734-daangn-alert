@@ -1,0 +1,36 @@
+{
+  "customerId": "4985734",
+  "partnerId": "4985734",
+  "customer": {
+    "kmongPartnerId": "4985734",
+    "nickname": "파란머리타조5405",
+    "customerId": "4985734"
+  },
+  "project": "daangn-keyword-alert",
+  "order": {
+    "status": "PAID",
+    "kmongOrderId": "7764719",
+    "priceKrw": 150000,
+    "dueAt": "2026-11-30T16:07:00Z",
+    "scope": "당근마켓 전국 키워드 20개+ 신규 상품 텔레그램 알림 봇 (3분 이내) + 웹 설정 페이지"
+  },
+  "product": "당근마켓 전국 키워드 신규 상품 텔레그램 알림 봇 + 웹 설정 페이지",
+  "stack": "Python 3.12 (Flask + gunicorn + requests + Pillow), SQLite",
+  "deploy": {
+    "host": "ubuntu@server (arm64, 100.80.6.63:8839)",
+    "url": "https://daangn-alert.neoworks.us",
+    "worker": "daangn-4985734",
+    "container": "kmong-4985734-daangn-alert",
+    "coolifyApp": "kmong-4985734-daangn-alert",
+    "dataVolume": "kmong-4985734-daangn-data:/app/data"
+  },
+  "telegram": {
+    "botfactoryCode": "cr64ma6wjj",
+    "token": "botfactory registry (never in files)"
+  },
+  "artifacts": {
+    "customerId": "4985734",
+    "sources": ["daangn-alert-log", "daangn-alert-watchdog", "daangn-alert-devnote"]
+  },
+  "createdAt": "2026-11-28"
+}

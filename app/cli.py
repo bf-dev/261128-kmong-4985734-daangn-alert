@@ -1,0 +1,142 @@
+"""Operator CLI: seed, one-shot cycles, synthetic card, end-to-end lag measurement.
+
+    python -m app.cli db-info
+    python -m app.cli run-once
+    python -m app.cli send-card --keyword 고야드          # newest real listing, sent to the chat
+    python -m app.cli wait-alert --keyword 아이폰 --timeout 900
+    python -m app.cli stats [--minutes 60]
+    python -m app.cli artifacts-test
+"""
+import argparse
+import json
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+from . import artifacts, config, daangn, db, defaults, poller, telegram
+
+
+def cmd_db_info(_a):
+    print(json.dumps({
+        "db": str(config.DB_PATH),
+        "keywords": [dict(k) for k in db.list_keywords()],
+        "seen": len(db.rows("SELECT 1 FROM seen")),
+        "alerts": len(db.rows("SELECT 1 FROM alerts")),
+        "global_on": poller.global_enabled(),
+        "chat_id": poller.chat_id(),
+    }, ensure_ascii=False, indent=2, default=str))
+
+
+def cmd_seed(_a):
+    if db.list_keywords():
+        print("keywords already present, not seeding")
+        return
+    for kw in defaults.DEFAULT_KEYWORDS:
+        db.add_keyword(kw, "", "", None, None)
+    print(f"seeded {len(defaults.DEFAULT_KEYWORDS)} keywords")
+
+
+def cmd_run_once(_a):
+    print(json.dumps(poller.run_cycle(), ensure_ascii=False))
+
+
+def cmd_send_card(a):
+    arts = daangn.fetch_articles(a.keyword)
+    if not arts:
+        print("no articles for that keyword", file=sys.stderr)
+        return 2
+    art = arts[0]
+    res = telegram.send_alert(art, a.keyword)
+    print(json.dumps({"sent": True, "article": art["title"], "url": art["url"],
+                      "message_id": res.get("message_id"), "photo": res.get("photo")}, ensure_ascii=False))
+    return 0
+
+
+def cmd_wait_alert(a):
+    """Wait until a new alert row appears, print its measured lag. For the acceptance run."""
+    start_max = db.row("SELECT COALESCE(MAX(id),0) AS m FROM alerts")["m"]
+    deadline = time.time() + a.timeout
+    while time.time() < deadline:
+        row = db.row("SELECT * FROM alerts WHERE id>? ORDER BY id ASC LIMIT 1", (start_max,))
+        if row:
+            out = dict(row)
+            if out.get("article_created_at") and out.get("sent_at"):
+                created = daangn.parse_dt(out["article_created_at"])
+                sent = datetime.fromisoformat(out["sent_at"])
+                out["lag_seconds_measured"] = (sent - created).total_seconds()
+            print(json.dumps(out, ensure_ascii=False, default=str, indent=2))
+            return 0
+        time.sleep(2)
+    print(json.dumps({"timeout": True, "waited_seconds": a.timeout}, ensure_ascii=False))
+    return 1
+
+
+def cmd_stats(a):
+    since = (datetime.now(timezone.utc) - timedelta(minutes=a.minutes)).isoformat(timespec="seconds")
+    rows = db.alerts_since(since)
+    lags = [r["lag_seconds"] for r in rows if r["lag_seconds"] is not None]
+    lags.sort()
+    dup_ids = db.rows("SELECT article_id, COUNT(*) c FROM alerts WHERE sent_at >= ? "
+                      "GROUP BY article_id HAVING c > 1", (since,))
+    old = db.rows("SELECT id, article_created_at, sent_at FROM alerts WHERE sent_at >= ? "
+                  "AND lag_seconds > ?", (since, config.ALERT_MAX_AGE_MIN * 60))
+    out = {
+        "window_minutes": a.minutes,
+        "alerts": len(rows),
+        "sent": sum(1 for r in rows if r["status"] == "sent"),
+        "errors": sum(1 for r in rows if r["status"] != "sent"),
+        "duplicate_article_ids": len(dup_ids),
+        "alerts_older_than_window": len(old),
+        "lag_seconds": {
+            "median": (lags[len(lags) // 2] if lags else None),
+            "max": (lags[-1] if lags else None),
+            "min": (lags[0] if lags else None),
+        },
+        "cycles": poller.STATE.cycles,
+        "last_cycle": poller.STATE.last_cycle_at,
+        "keywords": poller.STATE.keywords_polled,
+        "state": poller.summary_text(),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out["duplicate_article_ids"] == 0 and out["alerts_older_than_window"] == 0 else 3
+
+
+def cmd_artifacts_test(_a):
+    res = artifacts.report_sync("daangn-alert-devnote",
+                                "deploy smoke test from the container\n" + artifacts.diagnostics())
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("status") == 200 else 1
+
+
+def cmd_set_chat(a):
+    db.kv_set("telegram_chat_id", a.chat_id)
+    print("chat id set")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="app.cli")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("db-info").set_defaults(fn=cmd_db_info)
+    sub.add_parser("seed").set_defaults(fn=cmd_seed)
+    sub.add_parser("run-once").set_defaults(fn=cmd_run_once)
+    sub.add_parser("artifacts-test").set_defaults(fn=cmd_artifacts_test)
+    c = sub.add_parser("send-card")
+    c.add_argument("--keyword", required=True)
+    c.set_defaults(fn=cmd_send_card)
+    c = sub.add_parser("wait-alert")
+    c.add_argument("--keyword", default="")
+    c.add_argument("--timeout", type=int, default=900)
+    c.set_defaults(fn=cmd_wait_alert)
+    c = sub.add_parser("stats")
+    c.add_argument("--minutes", type=int, default=60)
+    c.set_defaults(fn=cmd_stats)
+    c = sub.add_parser("set-chat")
+    c.add_argument("chat_id")
+    c.set_defaults(fn=cmd_set_chat)
+    a = p.parse_args(argv)
+    db.connect()
+    return a.fn(a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

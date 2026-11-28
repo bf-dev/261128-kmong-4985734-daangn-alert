@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}로그인 · 당근 키워드 알림{% endblock %}
+{% block bodyclass %}login-page{% endblock %}
+{% block body %}
+<main class="login-shell">
+  <div class="login-card">
+    <div class="brand-mark" aria-hidden="true">🥕</div>
+    <h1>당근 키워드 알림</h1>
+    <p class="login-sub">키워드를 등록하면 새 상품이 올라올 때 텔레그램으로 알려드립니다.</p>
+    {% if error %}<p class="form-error" role="alert">{{ error }}</p>{% endif %}
+    <form method="post" action="{{ url_for('login', next=request.args.get('next', '')) }}" class="login-form">
+      <label for="username">아이디</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="off" required>
+      <label for="password">비밀번호</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <input type="hidden" name="next" value="{{ request.args.get('next', '') }}">
+      <button type="submit" class="btn-primary">로그인</button>
+    </form>
+  </div>
+</main>
+{% endblock %}
