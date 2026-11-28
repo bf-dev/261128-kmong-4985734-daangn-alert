@@ -21,7 +21,7 @@ from typing import Any
 
 import requests
 
-from . import artifacts, config, daangn, db, telegram
+from . import artifacts, config, daangn, db, state, telegram
 
 KST = timezone(timedelta(hours=9))
 _pool: ThreadPoolExecutor | None = None
@@ -147,15 +147,35 @@ def run_cycle() -> dict[str, Any]:
             ok, _reason = daangn.matches(kw["exclude"], kw["regions"], kw["price_min"], kw["price_max"], article)
             if not ok:
                 continue
+            # A keyword that has never sent anything is a cold start: only alert on
+            # listings from the last few minutes, not the whole 30-minute window.
+            if not kw["send_count"]:
+                age = (now - article["created_dt"]).total_seconds() if article.get("created_dt") else 0
+                if age > config.COLD_START_MIN * 60:
+                    continue
             candidates.append((kw, article))
 
     # Newest first: when the window holds a backlog, the freshest post wins the send budget.
     candidates.sort(key=lambda c: c[1].get("created_dt") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
 
+    # One listing can match several keywords; the customer gets one card per listing.
+    seen_ids: set[str] = set()
+    unique: list[tuple[Any, dict[str, Any]]] = []
     for kw, article in candidates:
+        if article["id"] in seen_ids:
+            continue
+        seen_ids.add(article["id"])
+        unique.append((kw, article))
+    candidates = unique
+
+    for kw, article in candidates[:config.MAX_SENDS_PER_CYCLE]:
         if send_blocked:
             break
         aid = article["id"]
+        # Re-check the age right before sending: a candidate found at 29 minutes must not
+        # go out at 31 minutes.
+        if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN, datetime.now(timezone.utc)):
+            continue
         with _device_lock:
             if _attempts.get(aid, 0) >= 5:
                 continue
@@ -303,6 +323,8 @@ def run_forever() -> None:
         if now - last_summary > config.SUMMARY_MINUTES * 60:
             try:
                 artifacts.report("daangn-alert-log", summary_text())
+                state.save()
+                state.upload()
             except Exception:
                 pass
             last_summary = now

@@ -96,6 +96,45 @@ def connect() -> sqlite3.Connection:
     return _conn
 
 
+def backup_to(path: str) -> str:
+    """Consistent copy (SQLite online backup API) for safe-deploy."""
+    import sqlite3 as _s
+    conn = connect()
+    with _lock:
+        dest = _s.connect(path)
+        try:
+            conn.backup(dest)
+        finally:
+            dest.close()
+    return path
+
+
+def restore_from(path: str) -> None:
+    """Replace the live database with a backup. The process must restart afterwards."""
+    global _conn
+    import os as _os
+    dest = str(config.DB_PATH)
+    with _lock:
+        if _conn is not None:
+            _conn.close()
+            _conn = None
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                _os.remove(dest + suffix)
+            except FileNotFoundError:
+                pass
+        src = connect_src = None
+        import sqlite3 as _s
+        src = _s.connect(path)
+        dst = _s.connect(dest)
+        try:
+            src.backup(dst)
+        finally:
+            src.close()
+            dst.close()
+    connect()
+
+
 @contextmanager
 def tx():
     conn = connect()

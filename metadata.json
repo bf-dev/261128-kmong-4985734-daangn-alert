@@ -1,5 +1,5 @@
 {
-  "customerId": "4985734",
+  "customerId": "dfb4c137-b41f-4e33-a513-e34884be6c9e",
   "partnerId": "4985734",
   "customer": {
     "kmongPartnerId": "4985734",
@@ -30,7 +30,12 @@
   },
   "artifacts": {
     "customerId": "4985734",
-    "sources": ["daangn-alert-log", "daangn-alert-watchdog", "daangn-alert-devnote"]
+    "sources": [
+      "daangn-alert-log",
+      "daangn-alert-watchdog",
+      "daangn-alert-devnote"
+    ]
   },
-  "createdAt": "2026-11-28"
+  "createdAt": "2026-11-28",
+  "customerName": "파란머리타조5405"
 }

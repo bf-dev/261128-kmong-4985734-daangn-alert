@@ -13,7 +13,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import artifacts, config, daangn, db, defaults, poller, telegram
+from . import artifacts, config, daangn, db, defaults, poller, state, telegram
 
 
 def cmd_db_info(_a):
@@ -108,6 +108,46 @@ def cmd_artifacts_test(_a):
     return 0 if res.get("status") == 200 else 1
 
 
+def cmd_backup(a):
+    path = db.backup_to(a.out)
+    print(json.dumps({"backup": path, "keywords": len(db.list_keywords()),
+                      "seen": len(db.rows("SELECT 1 FROM seen"))}))
+    return 0
+
+
+def cmd_restore(a):
+    db.restore_from(a.src)
+    print(json.dumps({"restored": a.src, "keywords": len(db.list_keywords()),
+                      "seen": len(db.rows("SELECT 1 FROM seen"))}))
+    return 0
+
+
+def cmd_state_export(a):
+    data = state.export_state()
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(json.dumps({"wrote": a.out, "keywords": len(data["keywords"]), "seen": len(data["seen"])}))
+    else:
+        print(text)
+    return 0
+
+
+def cmd_state_import(a):
+    data = json.loads(open(a.src, encoding="utf-8").read())
+    out = state.import_state(data, replace=a.replace)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_state_upload(_a):
+    state.save()
+    state.upload()
+    print(json.dumps({"queued": True, "file": str(state.STATE_FILE)}))
+    return 0
+
+
 def cmd_set_chat(a):
     db.kv_set("telegram_chat_id", a.chat_id)
     print("chat id set")
@@ -130,6 +170,20 @@ def main(argv=None):
     c = sub.add_parser("stats")
     c.add_argument("--minutes", type=int, default=60)
     c.set_defaults(fn=cmd_stats)
+    c = sub.add_parser("backup")
+    c.add_argument("--out", required=True)
+    c.set_defaults(fn=cmd_backup)
+    c = sub.add_parser("restore")
+    c.add_argument("--src", required=True)
+    c.set_defaults(fn=cmd_restore)
+    c = sub.add_parser("state-export")
+    c.add_argument("--out")
+    c.set_defaults(fn=cmd_state_export)
+    c = sub.add_parser("state-import")
+    c.add_argument("src")
+    c.add_argument("--replace", action="store_true")
+    c.set_defaults(fn=cmd_state_import)
+    sub.add_parser("state-upload").set_defaults(fn=cmd_state_upload)
     c = sub.add_parser("set-chat")
     c.add_argument("chat_id")
     c.set_defaults(fn=cmd_set_chat)

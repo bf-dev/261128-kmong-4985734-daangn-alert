@@ -7,7 +7,7 @@ from flask import (Flask, abort, flash, jsonify, redirect, render_template, requ
                    session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import config, db, poller
+from . import config, db, poller, state
 
 KST = timezone(timedelta(hours=9))
 app = Flask(__name__)
@@ -108,6 +108,7 @@ def change_password():
         flash("새 비밀번호 확인이 일치하지 않습니다.", "error")
     else:
         db.kv_set("admin_password_hash", generate_password_hash(new, method="pbkdf2:sha256:260000"))
+        state.save()
         flash("비밀번호를 바꿨습니다.", "ok")
     return redirect(url_for("index") + "#account")
 
@@ -241,6 +242,7 @@ def add_keyword():
         _comma_list(request.form.get("regions", "")),
         pmin, pmax,
     )
+    state.save()
     flash(f"'{keyword}' 알림을 등록했습니다.", "ok")
     return redirect(url_for("index"))
 
@@ -265,6 +267,7 @@ def update_keyword(kid: int):
         price_min=pmin,
         price_max=pmax,
     )
+    state.save()
     flash(f"'{keyword}' 알림을 수정했습니다.", "ok")
     return redirect(url_for("index"))
 
@@ -277,6 +280,7 @@ def toggle_keyword(kid: int):
     if not kw:
         abort(404)
     db.update_keyword(kid, active=0 if kw["active"] else 1)
+    state.save()
     flash(f"'{kw['keyword']}' 알림을 {'중지' if kw['active'] else '다시 시작'}했습니다.", "ok")
     return redirect(url_for("index"))
 
@@ -289,6 +293,7 @@ def delete_keyword(kid: int):
     if not kw:
         abort(404)
     db.delete_keyword(kid)
+    state.save()
     flash(f"'{kw['keyword']}' 알림을 삭제했습니다.", "ok")
     return redirect(url_for("index"))
 

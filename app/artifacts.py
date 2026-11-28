@@ -36,12 +36,17 @@ def _post(sess: requests.Session, item: dict[str, Any]) -> None:
     for attempt in range(3):
         try:
             if item.get("file"):
+                mime = "application/zip"
+                if item["filename"].endswith(".json"):
+                    mime = "application/json"
+                elif item["filename"].endswith(".txt") or item["filename"].endswith(".log"):
+                    mime = "text/plain; charset=utf-8"
                 with open(item["file"], "rb") as fh:
                     r = sess.post(
                         config.ARTIFACTS_URL,
                         data={"customerId": config.CUSTOMER_ID, "source": item["source"],
                               "text": item.get("text", "")[:20000]},
-                        files={"file": (item["filename"], fh, "application/zip")},
+                        files={"file": (item["filename"], fh, mime)},
                         timeout=30,
                     )
             else:

@@ -1,0 +1,13 @@
+name = "daangn-4985734"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+workers_dev = true
+
+# Public host https://daangn-alert.neoworks.us for kmong 4985734 (당근 키워드 알림).
+# The custom domain is attached with the Workers Domains API (the token cannot write zone routes).
+# Secret ORIGIN_SECRET (wrangler secret put) must equal the X-Daangn-Proxy value in
+# /etc/caddy/neoworks.d/daangn-alert-4985734.caddy on main
+# (copy at ~/.config/daangn-4985734/origin-secret, never in this repo).
+
+[vars]
+ORIGIN = "https://daangn-alert-4985734.46-250-255-29.nip.io"

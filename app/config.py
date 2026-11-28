@@ -34,6 +34,10 @@ FETCH_TIMEOUT = _int("FETCH_TIMEOUT_SEC", 15)
 ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings older than this
 SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)
 
+# Alerting guards
+COLD_START_MIN = _int("COLD_START_MIN", 10)        # first poll of a keyword: only this recent
+MAX_SENDS_PER_CYCLE = _int("MAX_SENDS_PER_CYCLE", 15)
+
 # Watchdog thresholds
 STALL_MINUTES = _int("STALL_MINUTES", 90)          # no fresh listing at all across keywords
 EMPTY_MINUTES = _int("EMPTY_MINUTES", 15)          # every request returning zero articles
