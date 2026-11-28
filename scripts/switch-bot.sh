@@ -33,5 +33,10 @@ mv "$ENVFILE.new" "$ENVFILE"
 echo "env set; redeploying with the database carried across"
 "$PROJECT_DIR/scripts/safe-deploy.sh"
 
+# Clean slate for the customer: our test-run alert history and seen set go away, so their
+# page starts empty and the first 30 minutes of listings can arrive normally.
+ssh -o BatchMode=yes "${SERVER_GATE:-server-gate}" exec "$APP" python -m app.cli reset-customer || true
+ssh -o BatchMode=yes "${SERVER_GATE:-server-gate}" restart "$APP" || true
+
 curl -fsS "https://daangn-alert.neoworks.us/healthz" | head -c 400; echo
 echo "customer must press 시작: https://t.me/$BOTNAME"

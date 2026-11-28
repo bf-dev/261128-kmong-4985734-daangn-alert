@@ -115,6 +115,7 @@ def run_cycle() -> dict[str, Any]:
         except daangn.SchemaError as exc:
             results.append((kw, exc))
             summary["schema_errors"] += 1
+            STATE.last_error = f"schema: {str(exc)[:200]}"
         except Exception as exc:  # LoaderError, timeout, anything
             results.append((kw, exc))
             summary["fetch_errors"] += 1
@@ -337,6 +338,7 @@ def start_background() -> None:
     try:
         me = telegram.get_me()
         STATE.bot_username = me.get("username")
+        STATE.telegram_ok = True
         telegram.set_commands()
     except Exception as exc:
         STATE.telegram_ok = False

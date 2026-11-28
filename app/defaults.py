@@ -3,7 +3,7 @@ They can edit, pause or delete any of them from the settings page."""
 
 DEFAULT_KEYWORDS = [
     "고야드",
-    "보테가베네타",
+    "보테가",
     "발렌시아가",
     "몽클레르",
     "프라다",

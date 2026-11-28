@@ -174,6 +174,17 @@ def cmd_state_upload(_a):
     return 0
 
 
+def cmd_reset_customer(_a):
+    """Clear test-run alert history and the seen set so the customer starts clean."""
+    db.execute("DELETE FROM alerts")
+    db.execute("DELETE FROM seen")
+    db.execute("DELETE FROM stats")
+    db.execute("UPDATE keywords SET send_count=0")
+    state.save()
+    print(json.dumps({"alerts": 0, "seen": 0, "keywords": len(db.list_keywords())}))
+    return 0
+
+
 def cmd_set_chat(a):
     db.kv_set("telegram_chat_id", a.chat_id)
     print("chat id set")
@@ -210,6 +221,7 @@ def main(argv=None):
     c.add_argument("--replace", action="store_true")
     c.set_defaults(fn=cmd_state_import)
     sub.add_parser("state-upload").set_defaults(fn=cmd_state_upload)
+    sub.add_parser("reset-customer").set_defaults(fn=cmd_reset_customer)
     c = sub.add_parser("set-chat")
     c.add_argument("chat_id")
     c.set_defaults(fn=cmd_set_chat)
