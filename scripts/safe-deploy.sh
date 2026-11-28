@@ -64,14 +64,16 @@ fi
 "$NW" env "$APP" --file "$ENVFILE" --runtime-only >/dev/null && echo "env applied"
 
 say "3/6 deploy"
-"$NW" deploy "$APP" --timeout 900 | tail -8
+# Coolify's own health view goes stale (reports unhealthy while docker says healthy and
+# /healthz answers 200), so its exit code is not trusted here: step 4 checks the app itself.
+"$NW" deploy "$APP" --timeout 900 | tail -8 || echo "(nw-deploy reported an unhealthy view; checking the app directly)"
 
 say "4/6 wait for the new container"
-for _ in $(seq 1 60); do
-  S inspect-status "$APP" 2>/dev/null | grep -q "healthy" && break
+for _ in $(seq 1 90); do
+  curl -fsS --max-time 10 "$URL/healthz" 2>/dev/null | grep -q '"ok":true' && break
   sleep 5
 done
-S inspect-status "$APP" || true
+curl -fsS --max-time 10 "$URL/healthz" | head -c 200; echo
 
 say "5/6 import state"
 if [ -n "${STATE:-}" ]; then

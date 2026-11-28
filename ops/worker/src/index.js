@@ -4,7 +4,8 @@
  * the session cookie and form bodies, and never edge-caches pages or the health check.
  */
 const PASS = ["accept", "accept-language", "content-type", "user-agent", "cookie", "referer",
-  "origin", "cache-control", "x-csrf-token"];
+  "origin", "cache-control", "x-csrf-token",
+  "x-state-token"];
 
 const CACHEABLE = /^\/static\//;
 
