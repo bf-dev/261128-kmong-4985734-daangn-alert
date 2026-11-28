@@ -31,6 +31,9 @@ Delivers: nationwide 당근마켓 new-listing alerts for 20+ keywords to the cus
   nw). The 20-bot slot on pokfulaam can only be read in BotFather `/mybots`, so it cannot be
   checked from here either. Only a human in Telegram can create it; never delete a bot to make
   a slot (owner's call).
+- This bot will live on **our account (pokfulaam)**: fallback after CREATE_BOT_BLOCKED on the
+  customer's account, 2026-11-28. Reason: their account answered
+  CREATE_BOT_BLOCKED. Record the final @username in this line once the token exists.
 - Customer Telegram id **8760309454** (`@abc31121`). Alerts must go there, and the customer must
   press 시작 once before the bot can message them. Never use 1122174433 as a customer admin id.
 - Until the real token exists the app runs with the **Neoworks test bot**
