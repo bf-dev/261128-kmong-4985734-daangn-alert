@@ -156,7 +156,7 @@ Artifacts sources: `daangn-alert-log` (boot + every 30 min), `daangn-alert-watch
 - `server-gate exec` argv is split on whitespace, so no argument may contain a space. Use the
   CLI subcommands (`python -m app.cli ...`), never `python -c "..."`.
 
-## Verified 2026-11-28 (engineer run)
+## Verified 2026-11-28 (engineer run, second pass after the state fix)
 
 - Public page, login through the Worker, add/edit/delete keyword, price presets: screenshots in
   `/tmp/kmong-work/4985734-daangn-alert/ui-*.png` (desktop, mobile, add form, added card).
@@ -166,3 +166,20 @@ Artifacts sources: `daangn-alert-log` (boot + every 30 min), `daangn-alert-watch
   (`daangn-alert-watchdog` rows in `artifacts-check 4985734`).
 - Live run summary: `python -m app.cli stats --minutes N` in the container (`lag_steady_state` is
   the meaningful number; a cold start reports listings that existed before the bot did).
+
+Second pass (verifier, 2026-11-28 17:42 to 18:11 UTC, on the deployed image after the state fix):
+
+- `/healthz` green twice: `{"ok":true,"keywords":18,"lastCycleSecondsAgo":8}` then
+  `{"cycles":68,"alertsTotal":58,"lastCycleSecondsAgo":22,"lastError":null,"telegram":{"ok":true}}`.
+- Settings UI through the public URL on desktop 1280x900 and mobile 390x844: renders, no horizontal
+  overflow (`scrollWidth 390` at 390 wide). Screenshots in the task dir (`verify-*.png`).
+- Keyword add/delete end to end in the UI: added `검증테스트` with the `10~50만원` preset (card showed
+  `가격: 10만원 ~ 50만원`), count 18 -> 19, deleted it, count back to 18, `db-info` agrees.
+- 28-minute live observation: 58 alerts, 58 sent, 0 errors, 0 duplicate article ids, 0 alerts older
+  than 30 min at send time; lag median 315.6s / max 1794.1s, steady state (after boot) 40 sends,
+  median 298.7s / max 978s. That is the real ceiling of the public feed, see "Data source".
+- Artifacts: newest `daangn-alert-state` 18:08:53Z holds 18 keywords / 72 seen;
+  `daangn-alert-log` summary rows arrive every 30 min with `fetch_errors=0 schema_errors=0`.
+
+Known open item: alerts go to our test bot `@neoworks_test_260930_bot` / chat 1122174433 until the
+customer's bot token exists (see "Telegram bot").
