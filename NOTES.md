@@ -103,7 +103,9 @@ So a redeploy starts with an empty database. Handled like this:
   `https://daangn-alert.neoworks.us/api/state/import` with header `X-State-Token`
   (token: `~/.config/daangn-4985734/state-token`, also in the Coolify env as
   `STATE_IMPORT_TOKEN`; the route answers 404 when the env var is empty), (7) verifies the
-  keyword and seen counts. Proven on 2026-11-28: 18 keywords + 18 seen in, 18 + 18 out.
+  keyword, seen and alert-history counts. Proven on 2026-11-28 across real redeploys:
+  18 keywords + 18 seen carried; later 18 keywords + 86 seen + 7 alert rows carried
+  (`{"alerts":7,"keywords":18,"seen":86}`), so the customer's 최근 발송 list survives too.
 - **The server gate cannot move data into a container.** `ssh server-gate exec` has no stdin
   (`python -` reads 0 bytes), no shell redirects (`sh -c 'cat > f'` is reduced to `cat` and only
   echoes), and drops quoting (`-c "code with spaces"` arrives split). So the earlier dump/restore
@@ -131,6 +133,8 @@ sent to a Neoworks ops chat. It never messages the customer.
 
 Artifacts sources: `daangn-alert-log` (boot + every 30 min), `daangn-alert-watchdog`,
 `daangn-alert-state`, `daangn-alert-devnote`. Check: `~/workspace/scripts/artifacts-check 4985734`.
+`OPS_TELEGRAM_BOT_TOKEN` / `OPS_TELEGRAM_CHAT_ID` are set to the test bot + our chat 1122174433, so an
+incident also pings us on Telegram (the customer is never messaged).
 
 ## Gotchas (each of these cost a cycle)
 
