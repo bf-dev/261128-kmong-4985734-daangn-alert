@@ -22,17 +22,27 @@
     "worker": "daangn-4985734",
     "container": "kmong-4985734-daangn-alert",
     "coolifyApp": "kmong-4985734-daangn-alert",
-    "dataVolume": "kmong-4985734-daangn-data:/app/data"
+    "dataVolume": null,
+    "coolifyAppUuid": "gqdcmke13rdqdirrznufwsva",
+    "repo": "https://github.com/bf-dev/261128-kmong-4985734-daangn-alert",
+    "repoVisibility": "public (Coolify cannot clone a private repo for a new customer: no deploy key)",
+    "persistence": "no persistent volume (nw-deploy mount is operator-only); scripts/safe-deploy.sh carries the SQLite DB across every redeploy, app/state.py snapshots it to the Artifacts API"
   },
   "telegram": {
     "botfactoryCode": "cr64ma6wjj",
-    "token": "botfactory registry (never in files)"
+    "token": "botfactory registry (never in files)",
+    "status": "blocked: customer account CREATE_BOT_BLOCKED; needs owner to create it on pokfulaam",
+    "customerTelegramId": "8760309454",
+    "customerTelegramUsername": "abc31121",
+    "runningWith": "Neoworks test bot @neoworks_test_260930_bot -> our chat 1122174433 until the real token exists",
+    "switchCommand": "scripts/switch-bot.sh <token> 8760309454 <bot username>"
   },
   "artifacts": {
     "customerId": "4985734",
     "sources": [
       "daangn-alert-log",
       "daangn-alert-watchdog",
+      "daangn-alert-state",
       "daangn-alert-devnote"
     ]
   },
