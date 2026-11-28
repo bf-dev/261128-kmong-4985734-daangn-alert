@@ -36,7 +36,7 @@ FETCH_WORKERS = _int("FETCH_WORKERS", 8)           # parallel keyword requests p
 # window of ~270 listings per query and ignores every filter/sort/page parameter, so a listing
 # that ranks low is simply absent; a narrower query ("샤넬 가방") ranks the same listing high in
 # its own window. Measured 2026-11-28: "샤넬" and "샤넬 가방" share only 49 of ~270 ids.
-QUERY_SUFFIXES = [x.strip() for x in os.environ.get("QUERY_SUFFIXES", "가방,지갑").split(",") if x.strip()]
+QUERY_SUFFIXES = [x.strip() for x in os.environ.get("QUERY_SUFFIXES", "가방,지갑,정품").split(",") if x.strip()]
 # One more suffix per keyword per cycle, taken from this list in turn. A listing only has to rank
 # inside one query's window to be seen, so widening the vocabulary lowers the age at first sight
 # without the request rate of polling every variant every cycle.
