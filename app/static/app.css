@@ -233,8 +233,11 @@ input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible
 /* ---------- status ---------- */
 .status-list { margin: 0; display: flex; flex-direction: column; gap: 8px; }
 .status-list > div { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
-.status-list dt { color: var(--ink-2); }
-.status-list dd { margin: 0; font-variant-numeric: tabular-nums; }
+.status-list dt { color: var(--ink-2); flex: 0 0 auto; }
+/* A long value (a bot @username) must wrap inside the row instead of overlapping the label
+   or the row below on a phone. */
+.status-list dd { margin: 0; font-variant-numeric: tabular-nums; min-width: 0;
+  text-align: right; overflow-wrap: anywhere; }
 
 /* ---------- badges ---------- */
 .badge {
