@@ -21,19 +21,25 @@ Delivers: nationwide 당근마켓 new-listing alerts for 20+ keywords to the cus
 
 ## Telegram bot (NOT yet the customer's bot)
 
-- Managed-bot request **cr64ma6wjj** (project daangn-keyword-alert). The customer pressed the
-  link but Telegram answered **CREATE_BOT_BLOCKED** on the 봇 만들기 screen (2026-11-28), so their
-  account cannot create bots.
-- Fallback (coordinator 2026-11-28): we create it on our build account (pokfulaam). **Blocked here**:
-  creating a bot needs the pokfulaam BotFather session (the owner's Telegram / the matrix bridge,
-  `~/.config/matrix-cli` on the owner's side, not readable from nw). Nothing on this account can
-  press 봇 만들기 for that account.
+- Request code **cr64ma6wjj**, project daangn-keyword-alert, suggested @daangnalert_bot (managed
+  bot). The customer pressed the link and Telegram answered **CREATE_BOT_BLOCKED** on the
+  봇 만들기 screen (2026-11-28), so their account cannot create bots.
+- Fallback (coordinator 2026-11-28): we create it on our build account **pokfulaam**
+  (numeric id 1122174433, the same account that owns `@neoworks_test_260930_bot`), named
+  당근 키워드 알림봇. **Blocked here**: Bot API has no create method and this lane has no
+  BotFather session for that account (`~/.config/matrix-cli` is the owner's side, absent on
+  nw). The 20-bot slot on pokfulaam can only be read in BotFather `/mybots`, so it cannot be
+  checked from here either. Only a human in Telegram can create it; never delete a bot to make
+  a slot (owner's call).
 - Customer Telegram id **8760309454** (`@abc31121`). Alerts must go there, and the customer must
-  press 시작 once before the bot can message them.
-- Until the real token exists the app runs with the **Neoworks test bot** `@neoworks_test_260930_bot`
-  (token in vault `neoworks-test-bot`) into **our** chat 1122174433. Never leave that in production:
-  `scripts/switch-bot.sh <token> 8760309454 <bot username>` sets the env and redeploys with the DB
-  carried across.
+  press 시작 once before the bot can message them. Never use 1122174433 as a customer admin id.
+- Until the real token exists the app runs with the **Neoworks test bot**
+  `@neoworks_test_260930_bot` (token in vault `neoworks-test-bot`) into **our** chat 1122174433.
+  Never leave that in production: `scripts/switch-bot.sh <token> 8760309454 <bot username>`
+  sets TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID in the Coolify env, redeploys with the state carried
+  across, resets the test history, and prints `https://t.me/<username>` for the customer to press
+  시작. `token: botfactory registry` does not apply here: this bot is not a customer-owned
+  managed bot, its token lives only in the Coolify env.
 
 ## Build / run
 
@@ -47,10 +53,16 @@ DATA_DIR=/tmp/x TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=... \
 One gunicorn worker: the poller and the watchdog are threads inside it (never run 2 workers: two
 pollers would double-send).
 
-CLI (`python -m app.cli ...` in the container, `ssh server-gate exec kmong-4985734-daangn-alert
-python -m app.cli <cmd>`): `db-info`, `seed`, `run-once`, `send-card --keyword X`, `wait-alert`,
-`stats --minutes N`, `backup --out P`, `restore --src P`, `state-export/import/upload`,
-`artifacts-test`, `set-chat`.
+CLI (`ssh server-gate exec kmong-4985734-daangn-alert python -m app.cli <cmd>`): `db-info`,
+`seed`, `run-once`, `send-card --keyword X`, `wait-alert`, `stats --minutes N`, `backup --out P`,
+`restore --src P`, `state-export [--out P]`, `state-import <file|-> [--replace]`, `state-upload`,
+`reset-customer`, `artifacts-test`, `set-chat <id>`.
+
+Machine endpoint: `POST /api/state/import` (JSON body = a state snapshot, header `X-State-Token`,
+24MB cap). Only for deploy restore; the admin UI is untouched.
+
+Tests: `.venv/bin/python -m unittest discover -s tests` (16: parsing, filters, freshness, card,
+and the import endpoint guard/import/disabled cases).
 
 ## Data source (verified 2026-11-28, measured again in this build)
 
@@ -83,19 +95,30 @@ no login, JSON (`text/remix-deferred`), ~220-285 `buySellArticles`, nationwide b
 
 The app is a Coolify app and `/app/data` is **not** a persistent volume: `nw-deploy mount` is
 operator-only and `--docker-options` allows no mounts for nw (`none are; ask the operator (bfdev)`).
-So a redeploy starts with an empty database. Handled two ways:
+So a redeploy starts with an empty database. Handled like this:
 
-- `scripts/safe-deploy.sh` dumps the DB out of the live container (SQLite backup API), pushes,
-  deploys, copies the dump back in, restores, restarts, and verifies the keyword/seen counts.
-  **Use it instead of a bare `nw-deploy deploy`.**
+- `scripts/safe-deploy.sh` is the only deploy path. It (1) runs `cli state-export` in the old
+  container (plain UTF-8 JSON on stdout), (2) commits and pushes main (Coolify builds GitHub),
+  (3) applies the env, (4) deploys, (5) waits for `/healthz`, (6) POSTs the snapshot to
+  `https://daangn-alert.neoworks.us/api/state/import` with header `X-State-Token`
+  (token: `~/.config/daangn-4985734/state-token`, also in the Coolify env as
+  `STATE_IMPORT_TOKEN`; the route answers 404 when the env var is empty), (7) verifies the
+  keyword and seen counts. Proven on 2026-11-28: 18 keywords + 18 seen in, 18 + 18 out.
+- **The server gate cannot move data into a container.** `ssh server-gate exec` has no stdin
+  (`python -` reads 0 bytes), no shell redirects (`sh -c 'cat > f'` is reduced to `cat` and only
+  echoes), and drops quoting (`-c "code with spaces"` arrives split). So the earlier dump/restore
+  of the SQLite file was never working, it restored an empty DB and wiped the keyword list on
+  2026-11-28. Do not go back to copying files through the gate: state moves over HTTPS.
+- The Worker forwards a header whitelist (`ops/worker/src/index.js`): a new internal header must
+  be added there or it never reaches the app (this is why the import first answered 403).
 - `SEED_DEFAULTS=0` in the Coolify env: a fresh container with an empty DB sends nothing, so the
-  swap window cannot produce duplicate alerts. Seed explicitly (`cli seed`) after a deliberate wipe.
+  swap window cannot produce duplicate alerts; safe-deploy imports the real state right after.
 - `app/state.py` also writes `/app/data/state.json` on every keyword change and uploads a snapshot
-  to the Artifacts API (`daangn-alert-state`) every 30 min: last-resort rebuild source.
+  to the Artifacts API (`daangn-alert-state`) every 30 min: last-resort rebuild source if a
+  redeploy skipped safe-deploy (`cli state-import <file>` takes the same JSON).
 
 If the operator ever adds a real mount (`/home/ubuntu/Documents/kmong-4985734-daangn-alert/data` ->
-`/app/data`), delete the safe-deploy workaround from DEPLOYMENT.md but keep the script (it is
-harmless: it restores what is already there).
+`/app/data`), drop the export/import steps but keep the script's push+deploy+verify.
 
 ## Watchdog (we promised to notice stalls ourselves)
 
@@ -129,6 +152,9 @@ Artifacts sources: `daangn-alert-log` (boot + every 30 min), `daangn-alert-watch
 - Coolify's own health view can sit at `running:starting` minutes after the container is healthy
   (`docker inspect` says healthy, `/healthz` 200). A deploy can therefore return
   "deployed but not healthy" while the app is fine: check `nw-deploy status` and the URL.
+  safe-deploy ignores nw-deploy's exit status and waits on `/healthz` itself.
+- `server-gate exec` argv is split on whitespace, so no argument may contain a space. Use the
+  CLI subcommands (`python -m app.cli ...`), never `python -c "..."`.
 
 ## Verified 2026-11-28 (engineer run)
 

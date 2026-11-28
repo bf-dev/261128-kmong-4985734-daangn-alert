@@ -10,11 +10,15 @@ repo: https://github.com/bf-dev/261128-kmong-4985734-daangn-alert (public, no se
 
 ```bash
 cd ~/workspace/kmong/projects/daangn-keyword-alert
-scripts/safe-deploy.sh            # push -> Coolify build -> restore DB -> restart -> verify
+scripts/safe-deploy.sh            # export state -> push -> Coolify build -> POST state back -> verify
 ```
 
 Never run a bare `nw-deploy deploy` for this app: the container has no persistent volume, and a
-redeploy without the restore starts with an empty database (see NOTES.md "Delivery / persistence").
+redeploy without the state import starts with an empty database (see NOTES.md "Delivery /
+persistence"). Recover a lost state with `cli state-export` from the last good container, or with
+the newest `daangn-alert-state` artifact (`artifacts-check 4985734`), then
+`curl -X POST https://daangn-alert.neoworks.us/api/state/import -H "X-State-Token: $(cat
+~/.config/daangn-4985734/state-token)" -H 'Content-Type: application/json' --data-binary @state.json`.
 `task_deploy` does not apply here either: it runs `server-deploy`, which needs a folder of this
 project under `/home/ubuntu/Documents/`, and this app is built by Coolify from GitHub instead.
 
@@ -23,7 +27,9 @@ project under `/home/ubuntu/Documents/`, and this app is built by Coolify from G
 `CUSTOMER_ID=4985734`, `APP_VERSION`, `PUBLIC_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`,
 `ADMIN_USER`, `ADMIN_PASSWORD_HASH`, `SESSION_SECRET`, `DATA_DIR=/app/data`,
 `POLL_INTERVAL_SEC=22`, `FETCH_WORKERS=8`, `ALERT_MAX_AGE_MIN=30`, `STALL_MINUTES=90`,
-`SEED_DEFAULTS=0`. Optional: `OPS_TELEGRAM_BOT_TOKEN`, `OPS_TELEGRAM_CHAT_ID`.
+`SEED_DEFAULTS=0`, `STATE_IMPORT_TOKEN` (deploy-time state restore; value in
+`~/.config/daangn-4985734/state-token` and in the env file). Optional: `OPS_TELEGRAM_BOT_TOKEN`,
+`OPS_TELEGRAM_CHAT_ID`.
 
 ```bash
 ~/workspace/scripts/nw-deploy/nw-deploy env kmong-4985734-daangn-alert \
