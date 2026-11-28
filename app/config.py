@@ -37,6 +37,11 @@ FETCH_WORKERS = _int("FETCH_WORKERS", 8)           # parallel keyword requests p
 # that ranks low is simply absent; a narrower query ("샤넬 가방") ranks the same listing high in
 # its own window. Measured 2026-11-28: "샤넬" and "샤넬 가방" share only 49 of ~270 ids.
 QUERY_SUFFIXES = [x.strip() for x in os.environ.get("QUERY_SUFFIXES", "가방,지갑").split(",") if x.strip()]
+# One more suffix per keyword per cycle, taken from this list in turn. A listing only has to rank
+# inside one query's window to be seen, so widening the vocabulary lowers the age at first sight
+# without the request rate of polling every variant every cycle.
+QUERY_ROTATION = [x.strip() for x in os.environ.get(
+    "QUERY_ROTATION", "백,옷,자켓,코트,신발,목걸이,반지,시계,정품").split(",") if x.strip()]
 FETCH_TIMEOUT = _int("FETCH_TIMEOUT_SEC", 15)
 ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings older than this
 SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)

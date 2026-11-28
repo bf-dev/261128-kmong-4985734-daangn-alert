@@ -90,6 +90,11 @@ def connect() -> sqlite3.Connection:
         _conn = sqlite3.connect(str(config.DB_PATH), check_same_thread=False, timeout=30)
         _conn.row_factory = sqlite3.Row
         _conn.executescript(SCHEMA)
+        # Migration: `via` records which query first surfaced a listing (base keyword or a suffix
+        # variant), so we can tell whether extra queries are what actually catch fresh posts.
+        cols = {r["name"] for r in _conn.execute("PRAGMA table_info(alerts)")}
+        if "via" not in cols:
+            _conn.execute("ALTER TABLE alerts ADD COLUMN via TEXT")
         _conn.execute("PRAGMA journal_mode=WAL")
         _conn.execute("PRAGMA synchronous=NORMAL")
         _conn.commit()
@@ -227,18 +232,18 @@ def prune_seen() -> None:
 def record_alert(**f) -> int:
     return execute(
         "INSERT INTO alerts(article_id, keyword_id, keyword, title, price, region, article_created_at,"
-        " detected_at, sent_at, lag_seconds, photo, status, error, message_id)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " detected_at, sent_at, lag_seconds, photo, status, error, message_id, via)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (f.get("article_id"), f.get("keyword_id"), f.get("keyword"), f.get("title"), f.get("price"),
          f.get("region"), f.get("article_created_at"), f.get("detected_at"), f.get("sent_at"),
          f.get("lag_seconds"), f.get("photo", 0), f.get("status", "pending"), f.get("error"),
-         f.get("message_id")),
+         f.get("message_id"), f.get("via")),
     )
 
 
 ALERT_FIELDS = ("article_id", "keyword_id", "keyword", "title", "price", "region",
                 "article_created_at", "detected_at", "sent_at", "lag_seconds", "photo",
-                "status", "error", "message_id")
+                "status", "error", "message_id", "via")
 
 
 def export_alerts(limit: int = 1000) -> list[dict]:

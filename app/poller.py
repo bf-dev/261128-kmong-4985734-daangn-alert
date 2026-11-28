@@ -109,17 +109,25 @@ def run_cycle() -> dict[str, Any]:
     # One keyword -> several queries: the keyword itself plus QUERY_SUFFIXES variants. Each is a
     # separate ranked window on Daangn's side, so the union sees far more of the index; a fresh
     # listing only has to rank inside one of them.
+    suffixes = list(config.QUERY_SUFFIXES)
+    if config.QUERY_ROTATION:
+        suffixes.append(config.QUERY_ROTATION[STATE.cycles % len(config.QUERY_ROTATION)])
     jobs: list[tuple[Any, str]] = []
     for kw in keywords:
         jobs.append((kw, kw["keyword"]))
-        for suffix in config.QUERY_SUFFIXES:
+        for suffix in suffixes:
             jobs.append((kw, f'{kw["keyword"]} {suffix}'))
     futures = [pool().submit(daangn.fetch_articles, query) for _kw, query in jobs]
     merged: dict[int, list[dict[str, Any]]] = {kw["id"]: [] for kw in keywords}
+    via: dict[int, dict[str, str]] = {kw["id"]: {} for kw in keywords}
     errors: dict[int, Exception] = {}
     for (kw, query), fut in zip(jobs, futures):
         try:
-            merged[kw["id"]].extend(fut.result(timeout=config.FETCH_TIMEOUT + 20))
+            rows = fut.result(timeout=config.FETCH_TIMEOUT + 20)
+            seen_here = via[kw["id"]]
+            for article in rows:
+                seen_here.setdefault(article.get("id"), query)
+            merged[kw["id"]].extend(rows)
         except daangn.SchemaError as exc:
             errors[kw["id"]] = exc
             summary["schema_errors"] += 1
@@ -201,7 +209,7 @@ def run_cycle() -> dict[str, Any]:
             db.bump_stat(_today(), "errors")
             with _device_lock:
                 _attempts[aid] = _attempts.get(aid, 0) + 1
-            db.record_alert(article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
+            db.record_alert(via=via.get(kw["id"], {}).get(aid), article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
                             title=article["title"], price=article.get("price"), region=article.get("region"),
                             article_created_at=article.get("created_at"), detected_at=db.iso(),
                             status="error", error=str(exc)[:500])
@@ -220,7 +228,7 @@ def run_cycle() -> dict[str, Any]:
         db.mark_seen(aid, kw["id"], kw["keyword"], article.get("created_at") or "")
         db.bump_send_count(kw["id"])
         db.bump_stat(_today(), "sent")
-        db.record_alert(article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
+        db.record_alert(via=via.get(kw["id"], {}).get(aid), article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
                         title=article["title"], price=article.get("price"), region=article.get("region"),
                         article_created_at=article.get("created_at"), detected_at=detected_at.isoformat(timespec="seconds"),
                         sent_at=sent_at.isoformat(timespec="seconds"), lag_seconds=lag,
