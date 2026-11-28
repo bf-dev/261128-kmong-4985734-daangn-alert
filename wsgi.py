@@ -18,6 +18,7 @@ def _bootstrap() -> None:
     if os.environ.get("SEED_DEFAULTS", "1") not in ("0", "false", "no") and not db.list_keywords():
         for kw in defaults.DEFAULT_KEYWORDS:
             db.add_keyword(kw, "", "", None, None)
+    db.kv_set("booted_at", db.iso())
     print(f"boot: keywords={len(db.list_keywords())} restored={restored}", flush=True)
     state.save()
     poller.start_background()

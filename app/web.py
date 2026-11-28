@@ -30,6 +30,22 @@ PRICE_PRESETS = [
 ]
 
 
+_failures: dict[str, list[float]] = {}
+
+
+def _too_many_failures(ip: str) -> bool:
+    import time as _t
+    now = _t.time()
+    hits = [t for t in _failures.get(ip, []) if now - t < 600]
+    _failures[ip] = hits
+    return len(hits) >= 8
+
+
+def _note_failure(ip: str) -> None:
+    import time as _t
+    _failures.setdefault(ip, []).append(_t.time())
+
+
 def _password_hash() -> str:
     stored = db.kv_get("admin_password_hash")
     return stored or config.ADMIN_PASSWORD_HASH
@@ -71,6 +87,10 @@ def inject():
 def login():
     error = None
     if request.method == "POST":
+        ip = (request.headers.get("X-Client-IP") or request.headers.get("CF-Connecting-IP")
+              or request.remote_addr or "?")
+        if _too_many_failures(ip):
+            return render_template("login.html", error="로그인 시도가 너무 많습니다. 10분 뒤에 다시 시도해주세요.")
         user = request.form.get("username", "").strip()
         pw = request.form.get("password", "")
         stored = _password_hash()
@@ -82,6 +102,7 @@ def login():
             if not nxt.startswith("/"):
                 nxt = url_for("index")
             return redirect(nxt)
+        _note_failure(ip)
         error = "아이디 또는 비밀번호가 맞지 않습니다."
     return render_template("login.html", error=error)
 

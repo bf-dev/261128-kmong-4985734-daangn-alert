@@ -71,9 +71,32 @@ def cmd_wait_alert(a):
     return 1
 
 
+def _lag_stats(rows, booted):
+    """Lag distribution for a set of alert rows; `steady` counts only listings created
+    after this process started (a cold start necessarily reports old listings)."""
+    def collect(subset):
+        vals = sorted(r["lag_seconds"] for r in subset if r["lag_seconds"] is not None)
+        if not vals:
+            return {"count": 0, "median": None, "max": None, "min": None}
+        return {"count": len(vals), "median": round(vals[len(vals) // 2], 1),
+                "max": round(vals[-1], 1), "min": round(vals[0], 1)}
+    steady = []
+    for r in rows:
+        try:
+            if booted and r["article_created_at"] and datetime.fromisoformat(r["article_created_at"].replace("Z", "+00:00")) >= booted:
+                steady.append(r)
+        except ValueError:
+            pass
+    return collect(rows), collect(steady)
+
+
 def cmd_stats(a):
     since = (datetime.now(timezone.utc) - timedelta(minutes=a.minutes)).isoformat(timespec="seconds")
     rows = db.alerts_since(since)
+    booted = None
+    bt = db.kv_get("booted_at")
+    if bt:
+        booted = datetime.fromisoformat(bt)
     lags = [r["lag_seconds"] for r in rows if r["lag_seconds"] is not None]
     lags.sort()
     dup_ids = db.rows("SELECT article_id, COUNT(*) c FROM alerts WHERE sent_at >= ? "
@@ -92,6 +115,9 @@ def cmd_stats(a):
             "max": (lags[-1] if lags else None),
             "min": (lags[0] if lags else None),
         },
+        "lag_all": _lag_stats(rows, booted)[0],
+        "lag_steady_state": _lag_stats(rows, booted)[1],
+        "booted_at": bt,
         "cycles": poller.STATE.cycles,
         "last_cycle": poller.STATE.last_cycle_at,
         "keywords": poller.STATE.keywords_polled,
