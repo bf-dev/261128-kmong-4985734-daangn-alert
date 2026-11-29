@@ -190,3 +190,106 @@ Second pass (verifier, 2026-11-28 17:42 to 18:11 UTC, on the deployed image afte
 
 Known open item: alerts go to our test bot `@neoworks_test_260930_bot` / chat 1122174433 until the
 customer's bot token exists (see "Telegram bot").
+
+## 1.4.0 (2026-11-29) live 04:50:35Z, commit c2c0720
+
+### 1.3.0 stall root cause (this is why the customer saw nothing for 65 min)
+
+`app/poller.py::run_cycle` used a local variable named `pool` (a list of keywords), which shadowed
+the module-level `pool()` that owns the `ThreadPoolExecutor`. Every cycle after the first one raised
+`TypeError: 'list' object is not callable` before fetching, so no cycle ever completed and no alert
+went out for 65 minutes (2026-11-29 02:2x to 03:3x). **`/healthz` kept answering 200 the whole
+time** because it only reported process liveness, not cycle freshness: the poller thread was alive
+and crashing in a loop while gunicorn served the health endpoint. The old watchdog was evaluated at
+the end of a cycle, which never ran, so no incident fired either.
+
+1.3.1 removed the shadowing. 1.4.0 fixes the two things that let a stall stay invisible.
+
+### What changed in 1.4.0
+
+- **Stall monitor thread** (`app/poller.py`): a dedicated daemon thread that is not the poller, so a
+  stuck or crashed poller cannot silence it. It uploads an incident and (when OPS_* is set) pings
+  the ops chat as soon as `now - last_cycle_at` passes `STALL_CYCLE_SEC` (240s).
+- **`/healthz` answers 503** once the last cycle is older than `HEALTH_MAX_AGE_SEC` (300s)
+  (`{"ok":false,"lastCycleSecondsAgo":...}`). A stale cycle is now a failed health check instead of
+  a green lie. `/livez` is a new liveness probe with no cycle logic.
+- **Docker `HEALTHCHECK` moved to `/livez`**, so the orchestrator restarts a wedged process but does
+  not kill the app for a 5-minute index hiccup it would recover from.
+- **`upsert_keyword_snapshot`** carries `id`, `created_at` and `send_count` across a deploy. Before
+  this, a restored keyword came back with `send_count = 0`, which the cold-start guard read as "a
+  brand new keyword" and the whole 30-min backlog was alerted (the 04:0xZ burst).
+- **`COLD_WINDOW_ONLY`** (default on): a keyword that has never sent anything only alerts on
+  listings created after the keyword's own `created_at`, so a fresh container or a new keyword
+  cannot backfill.
+- **Repost skip via `boostedAt`**: `daangn.is_repost()` drops a 끌올 listing whose
+  `boostedAt - createdAt` is over `REPOST_MIN_AGE_MIN` (10 min) and marks the id seen.
+- **`cli sight-stats`** reports first-appearance lag (createdAt -> the first cycle that saw the id in
+  any query) and splits boosted vs plain, so "our polling is slow" can be told apart from "Daangn's
+  index is slow".
+- Env as deployed (`/tmp/kmong-work/4985734-daangn-alert/env.coolify`): `VARIANT_SLOTS=4`,
+  `BASE_EVERY=2`, `REPOST_MIN_AGE_MIN=10`, `STALL_CYCLE_SEC=240`, `HEALTH_MAX_AGE_SEC=300`,
+  `POLL_INTERVAL_SEC=30`, `FETCH_WORKERS=12`, `COLD_WINDOW_ONLY=1`, `REPOST_SKIP=1`.
+- Tests: 27 (`python -m unittest discover -s tests`), including the stall monitor, the 503 path, the
+  state round-trip that keeps `id/created_at/send_count`, the cold-start cutoff and the repost skip.
+
+### Verified 2026-11-29 06:12-06:20Z (task 98fe94d9, read-only)
+
+- `/healthz`: `version 1.4.0, ok true, keywords 18, lastCycleSecondsAgo 10-71, lastError null`,
+  cycles 84 -> 90 in six minutes; `/livez` `{"ok":true}`.
+- 86 cycles between 04:51Z and 06:13Z. Gap median 59s, p90 83s, **max 119s**, zero gaps over 240s,
+  so no stall. 552 alerts in the 120-min window, 552 sent, 0 errors, 0 duplicate article ids, 0
+  alerts older than 30 min at send time.
+- **No boot burst.** First 10 minutes after boot (04:47:55-04:57:55Z): 36 alerts, all 36 from
+  listings created 04:44:23-04:53:31Z (all within 10 min of boot; nothing older was replayed). The
+  steady-state rate is about 46 alerts per 10 min, so 36 is below normal, not a backlog replay.
+- **send_count carried across the deploy, no reset** (05:18Z snapshot -> 06:13Z): 고야드 10->10,
+  보테가 16->20, 발렌시아가 25->33, 몽클레르 19->28, 프라다 43->63, 다미아니 0->2, 샤넬 72->112,
+  루이비통 51->69, 에르메스 39->51, 디올 62->94, 구찌 58->84, 셀린느 16->25, 로에베 4->8,
+  마르니 1->3, 생로랑 24->31, 펜디 11->17, 버버리 84->135, 발렌시아 4->4.
+
+### Measured 1.4.0 lag (alerts sent after 04:55Z, first sighting from the live DB)
+
+Pulled the live sqlite read-only (`ssh server-gate exec <app> cat /app/data/alert.db` + `-wal`) and
+joined alerts to sightings. n=356, **median 208.9s, p90 463.1s, p95 521.5s, max 605.0s, min 14.9s**,
+within 120s 27.0%, **within 180s 43.3%**, within 300s 68.0%, duplicate ids 0.
+
+- Baseline 1.3.1 (same method, 04:37Z export): n=233, median 267.9s, p90 784.9s, p95 1102s,
+  35.6% within 3 min. 1.4.0 is -22% median, -53% p95, +7.7 points within 3 min.
+- **Split by via**: base query n=226 median 222.7s (40.7% within 180s), narrow variant n=130 median
+  186.8s (47.7%). Deterministic, so the two numbers move together.
+- **Reposts are 0% of the sample**: `boostedAt == createdAt` for all 356 (median delta 0.0s), so every
+  late alert is a genuinely late first sighting in Daangn's search index, not a 끌올 replay.
+- **Decomposition** (the important one): `createdAt -> first sighting in any query` median 197.7s
+  (p90 443.3s); `first sighting -> Telegram send` median **12.0s** (p95 30.2s, max 37.0s). Our own
+  pipeline is not the problem; discovery in Daangn's ranked window is.
+
+### Why 3 minutes is still missed, and the one lever left (not deployed)
+
+Probe on 2026-11-29 06:21Z for 샤넬, 9 query strings, from main:
+
+- **An identical query returns an identical 269-id set every time** (3 fetches in a row, overlap
+  269/269/269). The old note "the window rotates between polls" is wrong: repeating a query adds
+  nothing. Only a NEW query string adds coverage (샤넬 vs 샤넬 가방 overlap 52/272).
+- Union of base + the 4 slots we poll = 910 ids; union of all 9 windows = 1783 ids (**1.96x**).
+- One query costs 2.1-3.3s. 90 queries at 12 workers = about 19-29s of fetching, and the cycle's
+  median 59s includes the 30s `POLL_INTERVAL_SEC` idle.
+- The newest listing inside a window was 507s to 1183s old at probe time (`new_15min` 0-5 of 270
+  items). Daangn agrees that recent items rank high only sometimes, so a 100% under-3-minute
+  guarantee is not reachable from our side.
+
+Highest-impact lever, in one change: **poll all 9 distinct windows per keyword per cycle instead of
+the rotating 4 plus a repeated base** (`VARIANT_SLOTS=8`, `BASE_EVERY=1`, all 8 suffixes), with
+`FETCH_WORKERS` raised (12 -> 24) and `POLL_INTERVAL_SEC` cut (30 -> 10) to keep the cycle near 45s.
+That is 1.96x the ids per cycle and a shorter sample interval, i.e. roughly 2.5x faster expected
+discovery: the 197.7s discovery median should land near 80s, putting most alerts inside 180s. Cost:
+about 162 requests per cycle (currently 72-90) against a public endpoint, so it needs a measured
+before/after run, not a blind push. The tail (605s max) stays, because it is Daangn's ranking.
+
+### Bot blocker (unchanged, see "Telegram bot")
+
+The customer's account still cannot create a bot (CREATE_BOT_BLOCKED) and Bot API has no create
+method (`createManagedBot`/`createBot` -> 404; only `getManagedBotToken` exists, and it needs a
+managed bot that someone already created). There is no MTProto user session on this host
+(no telethon/pyrogram, no `~/.config/matrix-cli`, no `*.session`), so a bot on our pokfulaam account
+needs one human action in BotFather. Alerts still go to chat 1122174433 (`TELEGRAM_CHAT_ID`), so the
+customer receives nothing yet: this is the delivery blocker, not the poller.
