@@ -47,6 +47,11 @@ class RateLimiter:
         with self._lock:
             return self._rate
 
+    def set_rate(self, rate: float) -> None:
+        """Set the average ceiling (capped at the configured base, floored at min)."""
+        with self._lock:
+            self._rate = max(self.min_rate, min(self.base_rate, float(rate)))
+
     def _refill(self, now: float) -> None:
         elapsed = now - self._last
         if elapsed > 0:

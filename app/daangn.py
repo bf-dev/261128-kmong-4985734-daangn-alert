@@ -81,10 +81,24 @@ def _label_for(idx: int) -> str:
     return "direct" if config.PROXIES[idx] == "direct" else f"p{idx + 1}"
 
 
+def _sync_rate() -> None:
+    """Keep the rate in step with the usable egresses of a spread.
+
+    A blocked endpoint leaves the rest sharing the same budget; without this the remaining
+    egresses would be driven at the full multi-endpoint rate and throttle in turn.
+    """
+    total = proxy_count()
+    if total <= 1:
+        return
+    lim = throttle.limiter()
+    lim.set_rate(lim.base_rate * max(1, healthy_egress_count()) / total)
+
+
 def quarantine(label: str, seconds: float | None = None) -> None:
     from . import config
     with _stats_lock:
         _quarantine[label] = time.time() + (seconds if seconds is not None else config.EGRESS_COOLDOWN_SEC)
+    _sync_rate()
 
 
 def quarantined() -> dict[str, int]:
@@ -242,6 +256,7 @@ def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, A
         _bump(label, "ok")
         with _stats_lock:
             _quarantine.pop(label, None)   # a success proves the egress recovered
+        _sync_rate()
         break
     else:  # pragma: no cover - the loop always returns or raises
         raise LoaderError(f"HTTP {last_status}")

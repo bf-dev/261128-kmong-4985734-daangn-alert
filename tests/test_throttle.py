@@ -214,7 +214,7 @@ class EgressSpreadTests(unittest.TestCase):
         self.assertEqual(daangn.healthy_egress_count(), 0)
         self.assertIn(daangn.session_for_request()[1], {"p1", "p2"})
 
-    def test_refused_egress_does_not_cut_the_global_rate(self):
+    def test_refused_egress_scales_the_rate_to_the_healthy_share(self):
         throttle.configure(rate=4.2, threshold=2, pause_sec=60)
         self.addCleanup(throttle.configure)
         s = FakeSession([Resp(429)])
@@ -222,8 +222,10 @@ class EgressSpreadTests(unittest.TestCase):
         self.addCleanup(setattr, daangn, "session_for_request", self._orig_session)
         with self.assertRaises(daangn.ThrottledError):
             daangn.fetch_articles("샤넬")
-        self.assertAlmostEqual(throttle.limiter().rate, 4.2, places=3,
-                               msg="two healthy egresses remain: the global rate must not drop")
+        # 2 egresses configured, one refused: the survivor gets its share, not the full quota
+        # (and not the adaptive halving that a single egress would get).
+        self.assertAlmostEqual(throttle.limiter().rate, 2.1, places=3,
+                               msg="one of two egresses remains: the rate must be its half")
         self.assertIn("p1", daangn.quarantined())
         self.assertFalse(throttle.breaker().is_open())
 
