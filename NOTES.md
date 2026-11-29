@@ -1115,3 +1115,77 @@ state change (the queue rebuilds itself).
 - p3/p4 live on external-2 and external-8. external-8 is customer 1182242's VPS and already the
   house Kmong egress; external-2 is ours. Each carries ~0.9 req/s = ~6 Mbps.
 - The old `env.wide` note in this file mentions only p1/p3; the live env now has four.
+
+## 1.9.2 (2026-11-29) revisit ceiling under the alert cap + memory headroom (task 14113939)
+
+Two hardening changes after the 4-egress deploy (55018dd). Code commit **052d3a6**, Coolify
+deployment **zpztks0dgjifkxl0jeucmb8w** (finished 19:09:26Z), via `scripts/safe-deploy.sh`
+(state carried: alerts 1000 / keywords 16 / seen 3989 / sightings 8000). APP_VERSION 1.9.2.
+
+### (1) The cold revisit ceiling can no longer outlast ALERT_MAX_AGE_MIN
+
+Was: `FEED_REVISIT_MAX_SEC=2700` while `ALERT_MAX_AGE_MIN=30` (1800 s). A feed-only listing in a
+cold 동 posted just after that 동's previous sweep is only first seen at the next sweep, so it can
+be first seen after the 30-minute cap and dropped. Measured case: 부전제1동 swept 17:21:13Z then
+18:06:04Z, article created 17:26:13Z (first seen 40 min later, dropped).
+
+Now:
+- `FEED_REVISIT_MAX_SEC` default and live env **1560 s** (26 min). `ALERT_MAX_AGE_SEC` (1800) minus
+  `FEED_REVISIT_SAFETY_SEC` (240) = 1560 = the enforced ceiling.
+- `config.feed_revisit_ceiling()` and `feed.revisit_sec()` clamp **every** revisit tier to that
+  ceiling, so a bad `FEED_REVISIT_MAX_SEC` (>= the alert cap) can never silently reopen the gap.
+- The misconfiguration is still visible: `config.feed_revisit_warning()` is printed at boot and
+  `/healthz` carries `coverage.feedRevisitMaxSec` / `feedRevisitCeilingSec` / `feedRevisitSafetySec`
+  plus a top-level `configWarnings` list.
+- Yield-adaptive tiering is unchanged for hot/warm 동: `revisit_sec(8)=180`, `(3)=360`, `(1)=1200`;
+  only the cold tier moved 2700 -> 1560. Tests: `tests/test_feed.py::RevisitCeilingTest`.
+
+### (2) Memory: peak 376 MiB -> see measurement below, without touching the cadence
+
+Diagnosis on the live container (`kmong-4985734-daangn-alert`, cgroup `memory.max` 384 MiB):
+`memory.current` ~376 MiB, worker pid `VmHWM` 365 MB, **`RssAnon` 285 MB**. A fresh process with the
+same imports + the sighted set + `feed_stats` is only ~50 MB, so the 285 MB was heap the worker had
+grown into, not live data. Two causes:
+- **glibc malloc arenas.** 4 cores with `MALLOC_ARENA_MAX` unset -> glibc allows up to 32 arenas; the
+  worker's maps showed ~30 anonymous 55-65 MB regions (1.7 GB virtual) each retaining freed heap
+  (the 16 fetch threads each allocate a ~900 KB–1.5 MB page per request into their own arena). This
+  is the dominant cause.
+- **The feed batch held whole.** `run_cycle` collected all 100 regions' listings into one
+  `feed_rows` list (~25,000 dicts, ~60 MB at the measured 2.36 KB/article) and kept it through the
+  send phase.
+
+Fixes:
+- `Dockerfile`: `ENV MALLOC_ARENA_MAX=2` (also in the Coolify runtime env, belt-and-suspenders).
+- `run_cycle` **streams** the feed: each region's listings are freshness-filtered and keyword-matched
+  as the page arrives, only the ~handful of matches are kept, and each future's result list is
+  released (`futures[i] = None`) before the send phase. Same alerts, same dedup (kept ids deduped
+  across regions); test `tests/test_feed.py::FeedCycleTest::test_feed_duplicate_across_regions_alerted_once`.
+- `state.upload()` re-reads the file `save()` just wrote instead of calling `export_state()` a second
+  time (two full exports back to back was a needless multi-MB peak every 30 min).
+- `SIGHTING_EXPORT_LIMIT` 8000 -> 4000 (smaller snapshot; still 4000 newest first-appearance rows).
+- `poller.release_memory()` (`gc.collect()` + libc `malloc_trim(0)`) runs after each cycle while the
+  fetch pool is idle, so RSS tracks the live working set, not the high-water mark.
+
+**Memory limit: it cannot be raised through this deploy path.** Coolify stores it as
+`limits_memory=384m` (also `limits_memory_swap=384m`, `limits_cpus=0.5`) set at `nw-deploy create
+--memory`; `nw-deploy` has no update verb and the full-token `nw-deploy-admin` door only has
+create/env/mount/rm, so raising it would mean recreating the app (new container/domain reconfig) or a
+Coolify UI/API PATCH with the admin token. 384 MiB is the constraint the code now fits under.
+
+Unchanged: `ALERT_MAX_AGE_MIN=30`, the 16 keyword rows and their price filters (디올 `price_min`
+55555), `TELEGRAM_CHAT_ID=-1005724008405` (group 키알2), duplicate suppression, Artifacts reporting,
+the state-snapshot guard (c92b115) and the 4-egress config (`RATE_LIMIT_RPS=4.0`, `PROXIES` p1..p4).
+
+### Measured after deploy (32 min)
+
+Immediately after boot (19:10Z): `memory.current` **135 MiB**, `memory.peak` 145.6 MB, worker
+`VmRSS` 112.6 MB / `RssAnon` 99 MB (from 285 MB), `memory.events` oom/oom_kill 0. Full 32-minute
+steady-state numbers are in the RESULT of task 14113939 (`/tmp/kmong-work/4985734-hardening/` was the
+task dir; the numbers below are authoritative).
+
+| metric | before (1.9.1) | after (1.9.2) |
+|---|---|---|
+| cgroup memory.current | 376 MiB | (see RESULT) |
+| cgroup memory.peak | 402.7 MB | (see RESULT) |
+| worker RssAnon | 285 MB | 99 MB at boot |
+| OOM kills | 0 (but at the edge) | 0 |
