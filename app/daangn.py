@@ -84,7 +84,12 @@ def session_for_request() -> tuple[requests.Session, str]:
     if not proxies:
         return _session_for((threading.get_ident(), 0), None), "direct"
     idx = next(_rr) % len(proxies)
-    return _session_for((threading.get_ident(), idx + 1), proxies[idx]), f"p{idx + 1}"
+    entry = proxies[idx]
+    if entry == "direct":
+        # The "direct" marker puts this host's own egress into the rotation next to the
+        # proxies, so a spread can use every egress that is proven clean at its own rate.
+        return _session_for((threading.get_ident(), idx + 1), None), "direct"
+    return _session_for((threading.get_ident(), idx + 1), entry), f"p{idx + 1}"
 
 
 def _bump(label: str, field: str) -> None:
