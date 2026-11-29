@@ -54,6 +54,23 @@ def _chat_unreachable(exc: Exception) -> bool:
     return any(marker in text for marker in _CHAT_UNREACHABLE_MARKERS)
 
 
+def _send_with_rate_limit_retry(article: dict[str, Any], keyword: str, target: str | None):
+    """send_alert with one Telegram 429 backoff.
+
+    A 429 is about our pace, not about this listing, so it must never consume the listing's
+    5-attempt budget or flag the bot as broken. Wait out Telegram's retry_after (capped) and
+    retry once; a second 429 stops the cycle and every remaining listing stays unseen.
+    """
+    try:
+        return telegram.send_alert(article, keyword, chat_id=target)
+    except telegram.TelegramRateLimit as exc:
+        STATE.telegram_rate_limited += 1
+        STATE.telegram_error = str(exc)[:300]
+        delay = min(max(float(exc.retry_after or 1), 1.0), config.TELEGRAM_RETRY_MAX_SEC)
+        time.sleep(delay)
+        return telegram.send_alert(article, keyword, chat_id=target)
+
+
 class State:
     def __init__(self) -> None:
         self.started_at = db.iso()
@@ -76,6 +93,7 @@ class State:
         self.schema_errors: int = 0
         self.telegram_ok: bool | None = None
         self.telegram_error: str | None = None
+        self.telegram_rate_limited: int = 0   # 429s seen (retried with backoff, not an article error)
         self.empty_since: str | None = None
         self.bot_username: str | None = None
         # Rate-limit state: a Daangn throttle pause is NOT an error and must not look like one.
@@ -299,7 +317,8 @@ def run_cycle() -> dict[str, Any]:
             if cutoff and article["created_dt"] < cutoff:
                 continue
             # A bumped (끌올) listing whose original post is old is a repost, not a new listing.
-            if config.REPOST_SKIP and daangn.is_repost(article, now, config.REPOST_MIN_AGE_MIN):
+            if config.REPOST_SKIP and daangn.is_repost(article, now, config.REPOST_MIN_AGE_MIN,
+                                                       config.REPOST_BUMP_MIN_SEC):
                 db.mark_seen(article["id"], kw["id"], kw["keyword"], article.get("created_at") or "")
                 summary["reposts"] = summary.get("reposts", 0) + 1
                 continue
@@ -318,19 +337,47 @@ def run_cycle() -> dict[str, Any]:
         unique.append((kw, article))
     candidates = unique
 
-    for kw, article in candidates[:config.MAX_SENDS_PER_CYCLE]:
+    # A backlog (more pending listings than one cycle's send budget) builds when the customer's
+    # chat is unreachable, during a redeploy or a poll pause. Unseen listings are dropped forever
+    # once they age past ALERT_MAX_AGE_MIN, so drain the backlog in one cycle, oldest first,
+    # against the age window as it stood when the cycle began. A normal cycle keeps the
+    # MAX_SENDS_PER_CYCLE budget and newest-first order.
+    flushing = len(candidates) > config.MAX_SENDS_PER_CYCLE
+    if flushing:
+        candidates.sort(key=lambda c: c[1].get("created_dt")
+                        or datetime.max.replace(tzinfo=timezone.utc))
+        send_budget = max(config.MAX_SENDS_PER_CYCLE, config.BACKLOG_FLUSH_MAX_SENDS)
+        flush_deadline = time.monotonic() + config.BACKLOG_FLUSH_MAX_SEC
+        summary["flush"] = len(candidates)
+    else:
+        send_budget = config.MAX_SENDS_PER_CYCLE
+        flush_deadline = None
+
+    for kw, article in candidates[:send_budget]:
         if send_blocked:
+            break
+        if flush_deadline is not None and time.monotonic() > flush_deadline:
+            summary["flush_deferred"] = summary.get("flush_deferred", 0) + 1
             break
         aid = article["id"]
         # Re-check the age right before sending: a candidate found at 29 minutes must not
-        # go out at 31 minutes.
-        if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN, datetime.now(timezone.utc)):
+        # go out at 31 minutes. During a flush the reference is the cycle start, so listings
+        # that were inside the window when it began are not lost mid-drain.
+        if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN,
+                            now if flushing else datetime.now(timezone.utc)):
             continue
         with _device_lock:
             if _attempts.get(aid, 0) >= 5:
                 continue
         try:
-            result = telegram.send_alert(article, kw["keyword"], chat_id=chat_id())
+            result = _send_with_rate_limit_retry(article, kw["keyword"], chat_id())
+        except telegram.TelegramRateLimit as exc:
+            # Still limited after the backoff: stop this cycle and keep the rest retryable.
+            STATE.telegram_ok = True            # a 429 proves the bot itself works
+            STATE.telegram_error = str(exc)[:300]
+            summary["send_throttled"] = summary.get("send_throttled", 0) + 1
+            send_blocked = True
+            break
         except Exception as exc:
             _send_fail_streak += 1
             chat_bad = _chat_unreachable(exc)

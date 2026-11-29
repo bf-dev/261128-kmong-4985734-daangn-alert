@@ -67,11 +67,15 @@ def import_state(data: dict[str, Any], replace: bool = False) -> dict[str, int]:
     cutoff = datetime.now(timezone.utc) - timedelta(days=config.SEEN_RETENTION_DAYS)
     for s in data.get("seen") or []:
         try:
-            if datetime.fromisoformat(s.get("seen_at", "")) < cutoff:
+            seen_at = datetime.fromisoformat(s.get("seen_at", ""))
+            if seen_at < cutoff:
                 continue
         except ValueError:
             continue
-        db.mark_seen(s.get("article_id", ""), s.get("keyword_id"), s.get("keyword", ""), s.get("created_at", ""))
+        # Keep the original seen_at: re-stamping every row at import time made the whole set
+        # look freshly seen (2332 rows at 08:19:09 on 2026-11-29) and extended its retention.
+        db.mark_seen(s.get("article_id", ""), s.get("keyword_id"), s.get("keyword", ""),
+                     s.get("created_at", ""), s.get("seen_at"))
         out["seen"] += 1
     out["alerts"] = db.restore_alerts(data.get("alerts") or [])
     for key, value in (data.get("kv") or {}).items():

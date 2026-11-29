@@ -388,7 +388,8 @@ def healthz():
         "keywords": st.keywords_polled,
         "alertsTotal": st.alerts_total,
         "globalOn": poller.global_enabled(),
-        "telegram": {"ok": st.telegram_ok, "bot": st.bot_username, "error": st.telegram_error},
+        "telegram": {"ok": st.telegram_ok, "bot": st.bot_username, "error": st.telegram_error,
+                     "rateLimited": st.telegram_rate_limited},
         "lastError": st.last_error,
         # Rate-limit state. `throttled` / `throttledUntil` is a deliberate pause, never an error.
         "throttled": throttled,

@@ -110,12 +110,25 @@ class ColdStartTests(unittest.TestCase):
     def test_old_repost_is_skipped_and_marked_seen(self):
         kid = db.add_keyword("샤넬")
         db.execute("UPDATE keywords SET send_count=5 WHERE id=?", (kid,))
-        repost = article(id="/kr/buy-sell/repost/", boosted_at="2026-11-29T04:00:00Z",
+        # A genuine bump: created 20 min ago, pushed back up 1 min ago.
+        repost = article(id="/kr/buy-sell/repost/",
+                         boosted_at=(datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds"),
                          created_at=(datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat(timespec="seconds"),
                          created_dt=datetime.now(timezone.utc) - timedelta(minutes=20))
         self._run([repost])
         self.assertEqual(self.sent, [])
         self.assertTrue(db.is_seen("/kr/buy-sell/repost/"))
+
+    def test_new_post_with_creation_bump_alerts(self):
+        # Daangn stamps boostedAt == createdAt on every new post; that is not a repost.
+        kid = db.add_keyword("샤넬")
+        db.execute("UPDATE keywords SET send_count=5 WHERE id=?", (kid,))
+        created = datetime.now(timezone.utc) - timedelta(minutes=20)
+        post = article(id="/kr/buy-sell/new-with-bump/",
+                       boosted_at=created.isoformat(timespec="seconds"),
+                       created_at=created.isoformat(timespec="seconds"), created_dt=created)
+        self._run([post])
+        self.assertEqual(self.sent, ["/kr/buy-sell/new-with-bump/"])
 
 
 class StallTests(unittest.TestCase):

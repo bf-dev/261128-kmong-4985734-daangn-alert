@@ -46,9 +46,57 @@ def cmd_send_card(a):
         print("no articles for that keyword", file=sys.stderr)
         return 2
     art = arts[0]
-    res = telegram.send_alert(art, a.keyword)
-    print(json.dumps({"sent": True, "article": art["title"], "url": art["url"],
+    # --chat is a one-off destination override for an ops proof send; it does not touch the
+    # configured TELEGRAM_CHAT_ID and the poller never reads it.
+    res = telegram.send_alert(art, a.keyword, chat_id=a.chat or None)
+    print(json.dumps({"sent": True, "article": art["title"], "url": art["url"], "price": art.get("price"),
+                      "region": art.get("region"), "created_at": art.get("created_at"),
+                      "chat_id": a.chat or None,
                       "message_id": res.get("message_id"), "photo": res.get("photo")}, ensure_ascii=False))
+    return 0
+
+
+def cmd_repair_seen(a):
+    """Un-see listings that were never sent and were not a genuine bump.
+
+    The 1.6.x repost rule marked every new post older than 10 minutes as seen without sending
+    it (Daangn stamps boostedAt == createdAt on every new post). Those listings were never
+    delivered; if they are still inside ALERT_MAX_AGE_MIN they belong to the customer. Prints
+    counts; only deletes with --apply.
+    """
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    now = _dt.now(_tz.utc)
+    fresh_cutoff = now - _td(minutes=config.ALERT_MAX_AGE_MIN)
+    cands = db.rows(
+        "SELECT s.article_id, s.created_at, s.seen_at FROM seen s WHERE NOT EXISTS ("
+        " SELECT 1 FROM alerts a WHERE a.article_id=s.article_id AND a.status='sent')")
+    fresh, genuine_repost, too_old, unknown = [], [], [], []
+    for r in cands:
+        created = daangn.parse_dt(r["created_at"])
+        if not created:
+            unknown.append(r)
+            continue
+        if created < fresh_cutoff:
+            too_old.append(r)
+            continue
+        g = db.row("SELECT created_at, boosted_at FROM sightings WHERE article_id=?", (r["article_id"],))
+        bumped = bool(g and g["boosted_at"])
+        if bumped:
+            b = daangn.parse_dt(g["boosted_at"])
+            if b and (b - created).total_seconds() > config.REPOST_BUMP_MIN_SEC:
+                genuine_repost.append(r)
+                continue
+        fresh.append(r)
+    out = {"scanned": len(cands), "unseen_and_fresh": len(fresh),
+           "genuine_repost_kept_seen": len(genuine_repost),
+           "already_too_old": len(too_old), "no_created_at": len(unknown),
+           "applied": False}
+    if a.apply:
+        for r in fresh:
+            db.execute("DELETE FROM seen WHERE article_id=?", (r["article_id"],))
+        out["applied"] = True
+        out["deleted"] = len(fresh)
+    print(json.dumps(out, ensure_ascii=False))
     return 0
 
 
@@ -375,7 +423,11 @@ def main(argv=None):
     sub.add_parser("artifacts-test").set_defaults(fn=cmd_artifacts_test)
     c = sub.add_parser("send-card")
     c.add_argument("--keyword", required=True)
+    c.add_argument("--chat", default="", help="one-off destination override (proof send)")
     c.set_defaults(fn=cmd_send_card)
+    c = sub.add_parser("repair-seen")
+    c.add_argument("--apply", action="store_true")
+    c.set_defaults(fn=cmd_repair_seen)
     c = sub.add_parser("wait-alert")
     c.add_argument("--keyword", default="")
     c.add_argument("--timeout", type=int, default=900)

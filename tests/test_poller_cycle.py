@@ -117,5 +117,138 @@ class CycleSmokeTest(unittest.TestCase):
                          "an article-specific error must count toward the retry cap")
 
 
+class SendPath20261129Test(unittest.TestCase):
+    """Regressions for the 2026-11-29 seen-set audit.
+
+    Daangn stamps boostedAt == createdAt on every new post, so the repost rule marked ordinary
+    listings older than 10 minutes as seen without sending them. On the live DB 683/683
+    sightings first seen within 30 minutes had boostedAt == createdAt.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from app import config, daangn, db, poller, state
+        config.DATA_DIR = Path(TMP.name)
+        config.DB_PATH = Path(TMP.name) / "alert.db"
+        state.import_state({"keywords": [], "seen": [], "alerts": [], "kv": {}}, replace=True)
+        db.execute("DELETE FROM keywords")
+        db.execute("DELETE FROM seen")
+        cls.config, cls.daangn, cls.db, cls.poller, cls.state = config, daangn, db, poller, state
+        cls.original_fetch = daangn.fetch_articles
+        cls.original_send = poller.telegram.send_alert
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.daangn.fetch_articles = cls.original_fetch
+        cls.poller.telegram.send_alert = cls.original_send
+
+    def setUp(self):
+        self.sent = []
+        self.poller._attempts.clear()
+        self.poller._send_fail_streak = 0
+        self.poller.STATE.telegram_ok = True
+        self.poller.STATE.telegram_rate_limited = 0
+
+    def _art(self, aid, minutes_old, boosted_at="same"):
+        from datetime import datetime, timezone
+        created = datetime.now(timezone.utc) - timedelta(minutes=minutes_old)
+        return {
+            "id": aid, "url": "https://www.daangn.com" + aid, "title": "에르메스 린디",
+            "content": "정품", "price": 3000000, "region": "역삼동",
+            "created_at": created.isoformat(timespec="seconds"), "created_dt": created,
+            "thumbnail": "", "boosted_at": created.isoformat(timespec="seconds")
+            if boosted_at == "same" else boosted_at,
+        }
+
+    def _run(self, articles, keyword="에르메스", send=None):
+        def fake_fetch(query, timeout=None):
+            return [dict(a) for a in articles] if keyword in query else []
+        self.daangn.fetch_articles = fake_fetch
+        kid = self.db.add_keyword(keyword)
+        self.db.execute("UPDATE keywords SET send_count=5 WHERE id=?", (kid,))
+        if send is None:
+            def send(a, kw, **k):
+                self.sent.append(a["id"])
+                return {"detected_at": datetime.now(timezone.utc), "message_id": 1}
+        self.poller.telegram.send_alert = send
+        return self.poller.run_cycle(), kid
+
+    def test_new_post_with_creation_bump_is_not_a_repost(self):
+        """boostedAt == createdAt is what Daangn stamps on every new post; it must still alert."""
+        aid = "/kr/buy-sell/hermes-new-20min/"
+        self._run([self._art(aid, 20)])
+        self.assertIn(aid, self.sent, "a 20-minute-old new post was silently dropped as a repost")
+
+    def test_real_bump_after_creation_is_a_repost(self):
+        from datetime import datetime, timezone
+        aid = "/kr/buy-sell/hermes-real-bump/"
+        art = self._art(aid, 20)
+        art["boosted_at"] = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(timespec="seconds")
+        self._run([art])
+        self.assertNotIn(aid, self.sent)
+        self.assertTrue(self.db.is_seen(aid), "a genuine bump must be skipped as a repost")
+
+    def test_failed_send_on_an_old_new_post_is_not_marked_seen(self):
+        from app import telegram
+        aid = "/kr/buy-sell/hermes-chat-not-found/"
+        def fail(a, kw, **k):
+            raise telegram.TelegramError("400: Bad Request: chat not found")
+        self._run([self._art(aid, 20)], send=fail)
+        self.assertFalse(self.db.is_seen(aid), "a failed send must never mark the article seen")
+        self.assertEqual(self.poller._attempts.get(aid, 0), 0)
+
+    def test_backlog_flush_drains_more_than_the_cycle_budget(self):
+        """20 pending fresh listings go out in one cycle (budget 15) while all are inside 30 min."""
+        arts = [self._art("/kr/buy-sell/hermes-flush-%02d/" % i, i) for i in range(20)]
+        summary, _kid = self._run(arts)
+        self.assertEqual(len(self.sent), 20, "the backlog was not flushed in one cycle")
+        self.assertEqual(summary.get("flush"), 20)
+        self.assertTrue(all(self.db.is_seen(a["id"]) for a in arts))
+
+    def test_aged_out_listing_is_not_flushed(self):
+        arts = [self._art("/kr/buy-sell/hermes-flush2-%02d/" % i, i) for i in range(20)]
+        old = self._art("/kr/buy-sell/hermes-too-old/", 31)
+        summary, _kid = self._run(arts + [old])
+        self.assertEqual(len(self.sent), 20)
+        self.assertNotIn("/kr/buy-sell/hermes-too-old/", self.sent)
+        self.assertFalse(self.db.is_seen("/kr/buy-sell/hermes-too-old/"))
+
+    def test_rate_limit_backs_off_and_retries_without_burning_attempts(self):
+        from app import telegram
+        aid = "/kr/buy-sell/hermes-429-once/"
+        calls = {"n": 0}
+        def flaky(a, kw, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise telegram.TelegramRateLimit("429: Too Many Requests: retry after 0", retry_after=0)
+            self.sent.append(a["id"])
+            return {"detected_at": datetime.now(timezone.utc), "message_id": 2}
+        self._run([self._art(aid, 2)], send=flaky)
+        self.assertIn(aid, self.sent, "a single 429 must be retried after the backoff, not dropped")
+        self.assertEqual(self.poller._attempts.get(aid, 0), 0)
+        self.assertTrue(self.db.is_seen(aid))
+        self.assertGreaterEqual(self.poller.STATE.telegram_rate_limited, 1)
+
+    def test_persistent_rate_limit_stops_the_cycle_retryably(self):
+        from app import telegram
+        aid = "/kr/buy-sell/hermes-429-always/"
+        def always(a, kw, **k):
+            raise telegram.TelegramRateLimit("429: Too Many Requests: retry after 0", retry_after=0)
+        self._run([self._art(aid, 2)], send=always)
+        self.assertFalse(self.db.is_seen(aid))
+        self.assertEqual(self.poller._attempts.get(aid, 0), 0)
+        self.assertFalse(self.db.rows("SELECT 1 FROM alerts WHERE article_id=?", (aid,)))
+        self.assertTrue(self.poller.STATE.telegram_ok, "a 429 must not flag the bot as broken")
+        self.assertEqual(self.poller._send_fail_streak, 0, "a 429 is not a send failure streak")
+
+    def test_state_import_preserves_seen_at(self):
+        aid = "/kr/buy-sell/hermes-seen-at/"
+        self.state.import_state({"keywords": [], "seen": [
+            {"article_id": aid, "keyword_id": 0, "keyword": "에르메스", "created_at": "",
+             "seen_at": "2026-11-27T10:00:00+00:00"}], "alerts": [], "kv": {}}, replace=False)
+        got = self.db.row("SELECT seen_at FROM seen WHERE article_id=?", (aid,))["seen_at"]
+        self.assertEqual(got, "2026-11-27T10:00:00+00:00")
+
+
 if __name__ == "__main__":
     unittest.main()

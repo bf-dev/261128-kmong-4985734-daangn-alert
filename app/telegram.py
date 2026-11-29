@@ -27,6 +27,15 @@ class TelegramError(Exception):
     pass
 
 
+class TelegramRateLimit(TelegramError):
+    """HTTP 429 / Too Many Requests. Retryable: it says how long to wait, not that the listing
+    or the bot is bad. Callers must not consume a retry budget for it."""
+
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 def _fmt_dt(dt: datetime) -> str:
     d = dt.astimezone(KST)
     return f"{d.year}. {d.month:02d}. {d.day:02d}. {d.hour:02d}:{d.minute:02d}:{d.second:02d}"
@@ -91,7 +100,19 @@ def _call(method: str, timeout: int = 25, files: dict | None = None, **params: A
     except ValueError:
         raise TelegramError(f"HTTP {r.status_code}: {r.text[:200]}")
     if not body.get("ok"):
-        raise TelegramError(f"{body.get('error_code')}: {body.get('description')}")
+        code = body.get("error_code")
+        desc = str(body.get("description") or "")
+        if code == 429 or "too many requests" in desc.lower():
+            retry_after = None
+            params = body.get("parameters") or {}
+            try:
+                retry_after = float(params.get("retry_after"))
+            except (TypeError, ValueError):
+                import re
+                m = re.search(r"retry after (\d+)", desc, re.I)
+                retry_after = float(m.group(1)) if m else None
+            raise TelegramRateLimit(f"{code}: {desc}", retry_after=retry_after)
+        raise TelegramError(f"{code}: {desc}")
     return body["result"]
 
 
@@ -152,6 +173,9 @@ def send_alert(article: dict[str, Any], keyword: str, chat_id: str | None = None
                     reply_markup={"inline_keyboard": keyboard},
                 )
                 return {"message_id": res.get("message_id"), "photo": True, "detected_at": detected}
+            except TelegramRateLimit:
+                # Rate limited, not a photo problem: never fall through to a second API call.
+                raise
             except TelegramError as exc:
                 # copy_text buttons are Bot API 7.11+; a 400 on markup retries once without them.
                 if "button" in str(exc).lower() or "copy" in str(exc).lower():

@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.0.0")
+APP_VERSION = os.environ.get("APP_VERSION", "1.7.0")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -86,8 +86,22 @@ MAX_SENDS_PER_CYCLE = _int("MAX_SENDS_PER_CYCLE", 15)
 COLD_WINDOW_ONLY = os.environ.get("COLD_WINDOW_ONLY", "1") not in ("0", "false", "no")
 # Daangn's 끌올 (bump) keeps the original createdAt and sets boostedAt. A bumped listing older than
 # this is a repost of an existing post, not a new one, so it is marked seen without an alert.
+# The guard below matters: Daangn also stamps boostedAt on EVERY new post, equal to createdAt
+# (measured 2026-11-29: 683/683 sightings first seen within 30 min had boostedAt == createdAt).
+# A repost therefore needs a bump materially later than creation, or every listing found more
+# than REPOST_MIN_AGE_MIN after it was posted is wrongly marked seen and never alerted.
 REPOST_SKIP = os.environ.get("REPOST_SKIP", "1") not in ("0", "false", "no")
 REPOST_MIN_AGE_MIN = _int("REPOST_MIN_AGE_MIN", 10)
+REPOST_BUMP_MIN_SEC = _int("REPOST_BUMP_MIN_SEC", 300)  # bumpedAt - createdAt must exceed this
+
+# Send pacing / backlog flush. Unseen listings older than ALERT_MAX_AGE_MIN are dropped forever,
+# so when more than MAX_SENDS_PER_CYCLE are pending (after a chat outage, a redeploy, a throttle
+# pause) one cycle drains up to BACKLOG_FLUSH_MAX_SENDS of them, oldest first, against the age
+# window frozen at cycle start. Normal cycles keep the MAX_SENDS_PER_CYCLE budget.
+BACKLOG_FLUSH_MAX_SENDS = _int("BACKLOG_FLUSH_MAX_SENDS", 150)
+BACKLOG_FLUSH_MAX_SEC = _int("BACKLOG_FLUSH_MAX_SEC", 210)
+# Telegram 429: wait at most this long for its retry_after, then resume next cycle.
+TELEGRAM_RETRY_MAX_SEC = _float("TELEGRAM_RETRY_MAX_SEC", 30)
 
 # Stall detection. The poller thread is monitored by a separate thread, because a crashed or
 # hung poller stops evaluating its own watchdog (2026-11-29: 65 minutes with no cycle at all

@@ -357,16 +357,24 @@ ALIASES = {
 }
 
 
-def is_repost(article: dict[str, Any], now: datetime, min_age_min: int) -> bool:
-    """A bumped (끌올) listing whose original createdAt is older than min_age_min.
+def is_repost(article: dict[str, Any], now: datetime, min_age_min: int,
+              bump_min_sec: int = 300) -> bool:
+    """A genuinely bumped (끌올) listing whose original createdAt is older than min_age_min.
 
-    The customer wants new posts, so a repost of something posted 20 minutes ago is not an
-    alert; it is marked seen and dropped. A bump within the first few minutes still alerts.
+    Daangn stamps boostedAt on every new post, equal to createdAt (measured 2026-11-29:
+    683/683 sightings first seen within 30 min had boostedAt == createdAt, and every fresh
+    sighting had boostedAt - createdAt <= 0). Testing only `boosted_at` therefore classified
+    every ordinary listing found more than 10 minutes after posting as a "repost", marked it
+    seen without sending, and lost it for good. A real repost needs the bump to be materially
+    later than creation (bump_min_sec), so an ordinary new post never matches here.
     """
     if not article.get("boosted_at"):
         return False
     created = article.get("created_dt")
     if not created:
+        return False
+    boosted = parse_dt(article["boosted_at"])
+    if not boosted or (boosted - created).total_seconds() <= bump_min_sec:
         return False
     return (now - created) > timedelta(minutes=min_age_min)
 

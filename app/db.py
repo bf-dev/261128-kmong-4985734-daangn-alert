@@ -255,10 +255,13 @@ def is_seen(article_id: str) -> bool:
     return row("SELECT 1 FROM seen WHERE article_id=?", (article_id,)) is not None
 
 
-def mark_seen(article_id: str, keyword_id: int | None, keyword: str, created_at: str) -> None:
+def mark_seen(article_id: str, keyword_id: int | None, keyword: str, created_at: str,
+              seen_at: str | None = None) -> None:
+    """Record an article as handled. `seen_at` is preserved by a state import so a redeploy
+    does not re-stamp the whole set as freshly seen (and extend its 7-day retention)."""
     execute(
         "INSERT OR IGNORE INTO seen(article_id, keyword_id, keyword, created_at, seen_at) VALUES(?,?,?,?,?)",
-        (article_id, keyword_id, keyword, created_at, iso()),
+        (article_id, keyword_id, keyword, created_at, seen_at or iso()),
     )
 
 
