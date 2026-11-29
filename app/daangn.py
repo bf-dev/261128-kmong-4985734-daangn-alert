@@ -192,17 +192,19 @@ def parse_price(value: Any) -> int | None:
     return int(s) if s else None
 
 
-def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, Any]]:
-    """One search request, rate-limited with bounded retries on 429/403.
+def fetch_text(url: str, params: dict[str, Any] | None = None,
+               cookies: dict[str, str] | None = None,
+               timeout: int | None = None) -> str:
+    """One rate-limited GET, bounded retries on 429/403, returns the body decoded as UTF-8.
 
+    Shared by the keyword search (app/feed.py also uses it for the region feed) so every
+    Daangn request goes through the same token bucket, egress rotation and circuit breaker.
     Raises LoaderError / SchemaError, or ThrottledError when Daangn keeps refusing or the
-    circuit breaker is open. Every attempt passes through the global token bucket.
+    circuit breaker is open.
     """
     br = throttle.breaker()
     lim = throttle.limiter()
     attempts = max(1, config.HTTP_MAX_ATTEMPTS)
-    url = config.SEARCH_URL
-    params = {"q": keyword, "_data": config.SEARCH_DATA_ROUTE}
     last_status: int | None = None
     r: requests.Response | None = None
     for attempt in range(attempts):
@@ -211,10 +213,23 @@ def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, A
         lim.acquire()
         sess, label = session_for_request()
         try:
-            r = sess.get(url, params=params, timeout=timeout or config.FETCH_TIMEOUT)
+            r = sess.get(url, params=params, cookies=cookies,
+                         timeout=timeout or config.FETCH_TIMEOUT)
         except requests.RequestException as exc:
             _bump(label, "errors")
             raise LoaderError(f"request failed: {exc.__class__.__name__}") from exc
+        finally:
+            # The region feed sends a per-request search_region cookie and the server answers
+            # with Set-Cookie for it. requests merges both into this session's jar, which would
+            # then carry one 동's region into every later keyword search on the same thread.
+            # Drop it so a feed request cannot change what a search request sees.
+            if cookies:
+                for c in list(sess.cookies):
+                    if c.name in cookies:
+                        try:
+                            sess.cookies.clear(c.domain, c.path, c.name)
+                        except KeyError:
+                            pass
         if r.status_code in (429, 403):
             _bump(label, "throttled")
             # With more than one egress, a single refused endpoint must not drag the global
@@ -262,20 +277,17 @@ def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, A
         raise LoaderError(f"HTTP {last_status}")
     if r is None:  # pragma: no cover
         raise LoaderError(f"HTTP {last_status}")
-    # The response is text/remix-deferred with no charset, so requests would decode it as
-    # latin-1 and mangle every Korean title. Always decode UTF-8 ourselves.
+    # The response is text/remix-deferred (search) or text/html (region feed) with no charset,
+    # so requests would decode it as latin-1 and mangle every Korean title. Always decode
+    # UTF-8 ourselves.
     text = r.content.decode("utf-8", errors="replace")
     if not text.strip():
         raise LoaderError("empty response body")
-    try:
-        payload = json.loads(text)
-    except ValueError as exc:
-        # A login page or a bot wall in HTML form is a site/structure change.
-        raise SchemaError(f"response is not JSON (starts with {text[:60]!r})") from exc
-    if not isinstance(payload, dict) or "buySellArticles" not in payload:
-        keys = list(payload.keys())[:8] if isinstance(payload, dict) else type(payload).__name__
-        raise SchemaError(f"buySellArticles missing (keys={keys})")
-    arts = payload.get("buySellArticles")
+    return text
+
+
+def normalize_articles(arts: Any) -> list[dict[str, Any]]:
+    """Map Daangn's raw article dicts (search JSON or feed HTML payload) to our shape."""
     if not isinstance(arts, list):
         raise SchemaError(f"buySellArticles is {type(arts).__name__}, not a list")
     out: list[dict[str, Any]] = []
@@ -301,6 +313,23 @@ def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, A
             "boosted_at": a.get("boostedAt"),
         })
     return out
+
+
+def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, Any]]:
+    """One keyword search request (JSON), rate-limited through fetch_text."""
+    text = fetch_text(config.SEARCH_URL,
+                      params={"q": keyword, "_data": config.SEARCH_DATA_ROUTE},
+                      timeout=timeout)
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        # A login page or a bot wall in HTML form is a site/structure change.
+        raise SchemaError(f"response is not JSON (starts with {text[:60]!r})") from exc
+    if not isinstance(payload, dict) or "buySellArticles" not in payload:
+        keys = list(payload.keys())[:8] if isinstance(payload, dict) else type(payload).__name__
+        raise SchemaError(f"buySellArticles missing (keys={keys})")
+    return normalize_articles(payload.get("buySellArticles"))
+
 
 
 # --- filters -------------------------------------------------------------

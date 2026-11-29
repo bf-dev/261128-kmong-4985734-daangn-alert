@@ -412,6 +412,20 @@ def healthz():
             "offKeyword": st.off_keyword,
             "coldBacklogSkipped": st.cold_backlog,
             "coldDeferred": st.cold_deferred,
+            # Region feed sweep (app/feed.py): the recency discovery path. `feedRegions` counts
+            # region requests served since boot, `feedCursor` is the live position in the region
+            # list, `feedFresh`/`feedMatched` count listings that were inside the 30-minute window
+            # and that named one of the customer's keywords.
+            "feedEnabled": config.FEED_ENABLED,
+            "feedRegionsPerCycle": config.FEED_REGIONS_PER_CYCLE,
+            "feedRegionTotal": st.feed_regions_total,
+            "feedCursor": st.feed_cursor,
+            "feedLastRegion": st.feed_last_region,
+            "feedRegions": st.feed_regions,
+            "feedErrors": st.feed_errors,
+            "feedItems": st.feed_items,
+            "feedFresh": st.feed_fresh,
+            "feedMatched": st.feed_matched,
         },
     }
     return jsonify(body), (503 if stalled else 200)

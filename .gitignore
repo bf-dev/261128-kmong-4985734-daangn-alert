@@ -1,5 +1,7 @@
 .env
 data/
+!app/data/
+!app/data/regions.json
 __pycache__/
 *.pyc
 .venv/

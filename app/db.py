@@ -356,6 +356,16 @@ def record_sighting(article_id: str, keyword: str, created_at: str | None,
             (article_id, keyword, created_at, iso(), lag_seconds, boosted_at))
 
 
+def record_sighting_at(article_id: str, keyword: str, created_at: str | None,
+                       lag_seconds: float | None, boosted_at: str | None,
+                       first_seen_at: str | None) -> None:
+    """Same row with the original first_seen_at (state import): re-stamping it at import time
+    would make every restored sighting look like it was first seen just now."""
+    execute("INSERT OR IGNORE INTO sightings(article_id, keyword, created_at, first_seen_at,"
+            " lag_seconds, boosted_at) VALUES(?,?,?,?,?,?)",
+            (article_id, keyword, created_at, first_seen_at or iso(), lag_seconds, boosted_at))
+
+
 def sightings_since(ts_iso: str) -> list[sqlite3.Row]:
     return rows("SELECT * FROM sightings WHERE first_seen_at >= ? ORDER BY first_seen_at ASC", (ts_iso,))
 

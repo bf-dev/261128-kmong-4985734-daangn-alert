@@ -21,7 +21,7 @@ from typing import Any
 
 import requests
 
-from . import artifacts, config, daangn, db, state, telegram, throttle
+from . import artifacts, config, daangn, db, feed, state, telegram, throttle
 
 KST = timezone(timedelta(hours=9))
 _pool: ThreadPoolExecutor | None = None
@@ -107,6 +107,16 @@ class State:
         self.matched_variant: int = 0
         self.cold_backlog: int = 0
         self.cold_deferred: int = 0
+        # Region feed sweep (app/feed.py): the recency discovery path the keyword search
+        # cannot provide. Counters since boot plus the live sweep position.
+        self.feed_regions: int = 0          # region feed requests that succeeded
+        self.feed_errors: int = 0
+        self.feed_items: int = 0            # listings returned by the feed (all keywords)
+        self.feed_fresh: int = 0            # of those, inside ALERT_MAX_AGE_MIN
+        self.feed_matched: int = 0          # of those, named one of the customer's keywords
+        self.feed_cursor: int = 0
+        self.feed_last_region: str | None = None
+        self.feed_regions_total: int = 0
 
 
 STATE = State()
@@ -243,40 +253,115 @@ def run_cycle() -> dict[str, Any]:
         slots = max(1, min(config.VARIANT_SLOTS, len(variant_pool)))
         start = (STATE.cycles * slots) % len(variant_pool)
         suffixes = [variant_pool[(start + i) % len(variant_pool)] for i in range(slots)]
-    jobs: list[tuple[Any, str]] = []
+    # job = ("s", keyword_row, query) for a keyword search, ("f", region, None) for a feed request
+    jobs: list[tuple[str, Any, str | None]] = []
     for kw in keywords:
         if STATE.cycles % config.BASE_EVERY == 0:
-            jobs.append((kw, kw["keyword"]))
+            jobs.append(("s", kw, kw["keyword"]))
         for suffix in suffixes:
-            jobs.append((kw, f'{kw["keyword"]} {suffix}'))
-    futures = [pool().submit(daangn.fetch_articles, query) for _kw, query in jobs]
+            jobs.append(("s", kw, f'{kw["keyword"]} {suffix}'))
+    # The region sweep: a rotating slice of one representative 동 per 시군구. Its listings are
+    # matched against EVERY keyword below, so the sweep cost does not grow with the number of
+    # keywords (the keyword search does), which is what makes nationwide coverage fit ~2 req/s.
+    feed_regions: list[dict[str, Any]] = []
+    if config.FEED_ENABLED and config.FEED_REGIONS_PER_CYCLE > 0:
+        try:
+            cursor = int(db.kv_get("feed_cursor", "0") or 0)
+        except ValueError:
+            cursor = 0
+        feed_regions, next_cursor = feed.pick_regions(cursor, config.FEED_REGIONS_PER_CYCLE)
+        if feed_regions:
+            STATE.feed_cursor = next_cursor
+            STATE.feed_regions_total = len(feed.load_regions())
+            jobs.extend(("f", region, None) for region in feed_regions)
+    futures = [pool().submit(daangn.fetch_articles, query) if kind == "s"
+               else pool().submit(feed.fetch_region, obj)
+               for kind, obj, query in jobs]
     merged: dict[int, list[dict[str, Any]]] = {kw["id"]: [] for kw in keywords}
     via: dict[int, dict[str, str]] = {kw["id"]: {} for kw in keywords}
     errors: dict[int, Exception] = {}
-    for (kw, query), fut in zip(jobs, futures):
+    feed_rows: list[dict[str, Any]] = []
+    feed_seen_ids: set[str] = set()
+    for (kind, obj, query), fut in zip(jobs, futures):
         touch_progress()      # each returned result is progress; a slow fetch phase is not a stall
         try:
             rows = fut.result(timeout=config.FETCH_TIMEOUT + 20)
-            seen_here = via[kw["id"]]
-            for article in rows:
-                seen_here.setdefault(article.get("id"), query)
-            merged[kw["id"]].extend(rows)
+            if kind == "s":
+                kw = obj
+                seen_here = via[kw["id"]]
+                for article in rows:
+                    seen_here.setdefault(article.get("id"), query or "")
+                merged[kw["id"]].extend(rows)
+            else:
+                region = obj
+                STATE.feed_regions += 1
+                STATE.feed_items += len(rows)
+                STATE.feed_last_region = f'{region.get("gu") or region.get("name")}/{region.get("name")}'
+                for article in rows:
+                    aid = article.get("id")
+                    if aid and aid not in feed_seen_ids:
+                        feed_seen_ids.add(aid)
+                        feed_rows.append(article)
         except daangn.ThrottledError as exc:
             # Rate limited, not a site change. Counted separately so a throttle burst never
             # becomes `all N search requests failed`.
             summary["throttled_requests"] = summary.get("throttled_requests", 0) + 1
-            errors[kw["id"]] = exc
+            if kind == "s":
+                errors[obj["id"]] = exc
+            else:
+                STATE.feed_errors += 1
+                summary["feed_errors"] = summary.get("feed_errors", 0) + 1
         except daangn.SchemaError as exc:
-            errors[kw["id"]] = exc
+            if kind == "s":
+                errors[obj["id"]] = exc
+            else:
+                STATE.feed_errors += 1
+                summary["feed_errors"] = summary.get("feed_errors", 0) + 1
             summary["schema_errors"] += 1
             STATE.last_error = f"schema: {str(exc)[:200]}"
         except Exception as exc:  # LoaderError, timeout, anything
             summary["fetch_errors"] += 1
-            errors.setdefault(kw["id"], exc)
+            if kind == "s":
+                errors.setdefault(obj["id"], exc)
+            else:
+                STATE.feed_errors += 1
+                summary["feed_errors"] = summary.get("feed_errors", 0) + 1
+
+    # Feed listings are candidates for every keyword: the sweep is keyword-independent, the
+    # 1.8.0 matcher decides per keyword whether a listing names the customer's brand.
+    #
+    # Two filters keep this affordable and keep the database small:
+    #   * only listings inside ALERT_MAX_AGE_MIN (nothing older can ever be alerted), and
+    #   * only listings that name at least one of the customer's keywords. Nationwide the feed
+    #     carries ~2k fresh listings per full sweep (~100k/day); recording every one in sightings
+    #     would grow the table to hundreds of thousands of rows a week and bloat the state
+    #     snapshot, while only the brand matches can produce an alert or a lag measurement.
+    if feed_rows:
+        now_feed = datetime.now(timezone.utc)
+        fresh_rows = [a for a in feed_rows if daangn.fresh(a, config.ALERT_MAX_AGE_MIN, now_feed)]
+        summary["feed_items"] = len(feed_rows)
+        summary["feed_fresh"] = len(fresh_rows)
+        STATE.feed_fresh += len(fresh_rows)
+        kept: list[dict[str, Any]] = []
+        for article in fresh_rows:
+            if any(daangn.match_kind(kw["keyword"], article) for kw in keywords):
+                kept.append(article)
+        STATE.feed_matched += len(kept)
+        summary["feed_matched"] = len(kept)
+        for kw in keywords:
+            merged[kw["id"]].extend(kept)
+            seen_here = via[kw["id"]]
+            for article in kept:
+                seen_here.setdefault(article.get("id"), "feed")
     results: list[tuple[Any, list[dict[str, Any]] | Exception]] = []
     for kw in keywords:
         rows = merged[kw["id"]]
         results.append((kw, rows if rows else errors.get(kw["id"], [])))
+    if feed_regions:
+        try:
+            db.kv_set("feed_cursor", str(STATE.feed_cursor))
+        except Exception:
+            pass
 
     # First-appearance tracking: the lag from a listing's createdAt to the first cycle that saw it
     # in ANY query. This is what separates "our polling is slow" from "Daangn's index is slow".

@@ -27,14 +27,22 @@ def export_state() -> dict[str, Any]:
                           "active", "created_at", "send_count")})
     seen = [dict(r) for r in db.rows("SELECT * FROM seen ORDER BY seen_at DESC LIMIT 20000")]
     kv = {r["key"]: r["value"] for r in db.rows("SELECT * FROM kv")}
+    # sightings: first-appearance evidence (which cycle first saw an id and the lag it already
+    # had). Without it a redeploy makes every listing first sighted before the restart
+    # unprovable: on 2026-11-29 the 12:21Z restart left everything first seen before 12:24:47Z
+    # with no record, so the coverage audit could not tell "never appeared" from "we lost it".
+    sightings = [dict(r) for r in db.rows(
+        "SELECT * FROM sightings ORDER BY first_seen_at DESC LIMIT ?",
+        (config.SIGHTING_EXPORT_LIMIT,))]
     return {
-        "version": 2,
+        "version": 3,
         "exported_at": db.iso(),
         "app": "daangn-keyword-alert",
         "customer_id": config.CUSTOMER_ID,
         "app_version": config.APP_VERSION,
         "keywords": keywords,
         "seen": seen,
+        "sightings": sightings,
         "alerts": db.export_alerts(1000),
         "kv": kv,
     }
@@ -78,6 +86,14 @@ def import_state(data: dict[str, Any], replace: bool = False) -> dict[str, int]:
                      s.get("created_at", ""), s.get("seen_at"))
         out["seen"] += 1
     out["alerts"] = db.restore_alerts(data.get("alerts") or [])
+    for s in data.get("sightings") or []:
+        try:
+            db.record_sighting_at(s.get("article_id", ""), s.get("keyword") or "",
+                                  s.get("created_at"), s.get("lag_seconds"), s.get("boosted_at"),
+                                  s.get("first_seen_at"))
+            out["sightings"] = out.get("sightings", 0) + 1
+        except Exception:
+            continue
     for key, value in (data.get("kv") or {}).items():
         if key in ("admin_password_hash", "telegram_chat_id", "global_on"):
             db.kv_set(key, str(value))

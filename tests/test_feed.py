@@ -1,0 +1,171 @@
+"""Region feed (app/feed.py): the recency discovery path.
+
+The keyword search is relevance-ranked and ignores paging/sort (measured 2026-11-29), so the
+per-구 buy-sell feed is the only source that surfaces brand-new listings. These tests pin the
+parser (SSR page shape, "]" inside a title), the cookie format Daangn expects, the rotation of
+the sweep and the poller integration (feed listings reaching a keyword without any search hit).
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+TMP = tempfile.TemporaryDirectory()
+os.environ.setdefault("DATA_DIR", TMP.name)
+
+
+def page(articles):
+    """A minimal /kr/buy-sell/ page: the SSR payload shape the feed parser slices out."""
+    payload = {
+        "hasListData": True, "keyword": "", "buySellArticles": articles, "productAds": [],
+        "searchRegion": {"id": "144", "name": "송천동"},
+    }
+    return ('<html><script>window.__remixContext = {"state":{"loaderData":{'
+            '"routes/_buy-sell-shell":' + json.dumps(payload, ensure_ascii=False) +
+            '}}};</script></html>')
+
+
+def art(slug, title, age_s=60, region="미아동"):
+    now = datetime.now(timezone.utc)
+    created = (now - timedelta(seconds=age_s)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return {"id": f"/kr/buy-sell/{slug}/", "href": f"/kr/buy-sell/{slug}/", "title": title,
+            "content": "정품", "price": "250000", "status": "Ongoing",
+            "createdAt": created, "boostedAt": created, "region": {"name": region}}
+
+
+class FeedParseTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from app import feed
+        cls.feed = feed
+
+    def test_parse_basic(self):
+        html = page([art("a1", "스톤아일랜드 멤브라나"), art("a2", "몽클레르 마야프")])
+        rows = self.feed.parse_feed_html(html)
+        self.assertEqual([r["id"] for r in rows], ["/kr/buy-sell/a1/", "/kr/buy-sell/a2/"])
+        self.assertEqual(rows[0]["title"], "스톤아일랜드 멤브라나")
+        self.assertEqual(rows[0]["price"], 250000)
+        self.assertEqual(rows[0]["region"], "미아동")
+        self.assertIsNotNone(rows[0]["created_dt"])
+
+    def test_bracket_inside_title_is_not_the_end(self):
+        # The fast path looks for '],"productAds"'; a title with ']' must not truncate the array.
+        html = page([art("b1", "[정품] 스톤아일랜드 ] 크링클랩스"), art("b2", "두번째")])
+        rows = self.feed.parse_feed_html(html)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("]", rows[0]["title"])
+
+    def test_missing_array_is_a_schema_error(self):
+        from app import daangn
+        with self.assertRaises(daangn.SchemaError):
+            self.feed.parse_feed_html("<html>blocked</html>")
+
+    def test_region_cookie_is_daangn_format(self):
+        import base64
+        raw = base64.b64decode(self.feed.region_cookie(144, "송천동")).decode()
+        self.assertEqual(json.loads(raw), {"regionId": "144", "regionName": "송천동", "countryCode": "kr"})
+
+    def test_pick_regions_rotates_and_wraps(self):
+        self.feed._regions = [{"id": i, "name": f"동{i}", "gu": "구"} for i in range(5)]
+        try:
+            got, nxt = self.feed.pick_regions(3, 3)
+            self.assertEqual([r["id"] for r in got], [3, 4, 0])
+            self.assertEqual(nxt, 1)
+            got, nxt = self.feed.pick_regions(0, 10)
+            self.assertEqual(len(got), 5)
+            self.assertEqual(nxt, 0)
+        finally:
+            self.feed._regions = None
+
+
+class FeedCycleTest(unittest.TestCase):
+    """A cycle with no search hit at all still alerts when the feed carries the listing."""
+
+    @classmethod
+    def setUpClass(cls):
+        from app import config, daangn, db, feed, poller
+        config.DATA_DIR = Path(TMP.name)
+        config.DB_PATH = Path(TMP.name) / "alert.db"
+        db.connect()
+        cls.config, cls.daangn, cls.db, cls.poller, cls.feed = config, daangn, db, poller, feed
+        cls.orig_fetch = daangn.fetch_articles
+        cls.orig_region = feed.fetch_region
+        cls.orig_send = poller.telegram.send_alert
+        cls.orig_enabled = config.FEED_ENABLED
+        cls.orig_per_cycle = config.FEED_REGIONS_PER_CYCLE
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.daangn.fetch_articles = cls.orig_fetch
+        cls.feed.fetch_region = cls.orig_region
+        cls.poller.telegram.send_alert = cls.orig_send
+        # Leave the feed off for the other suites: they stub the search layer only.
+        cls.config.FEED_ENABLED = cls.orig_enabled
+        cls.config.FEED_REGIONS_PER_CYCLE = cls.orig_per_cycle
+        cls.feed._regions = None
+
+    def test_feed_only_listing_is_alerted_and_attributed(self):
+        # No keyword query ever returns the listing (the measured real-world case).
+        self.daangn.fetch_articles = lambda query, timeout=None: []
+        rows = [dict(r) for r in [
+            {"id": "/kr/buy-sell/feed-1/", "url": "https://www.daangn.com/kr/buy-sell/feed-1/",
+             "title": "스톤아일랜드 멤브라나 TC M", "content": "정품", "price": 250000,
+             "status": "Ongoing", "region": "송천동",
+             "created_at": (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds"),
+             "created_dt": datetime.now(timezone.utc) - timedelta(minutes=3),
+             "thumbnail": "", "boosted_at": None},
+            {"id": "/kr/buy-sell/feed-2/", "url": "https://www.daangn.com/kr/buy-sell/feed-2/",
+             "title": "나이키 운동화", "content": "", "price": 50000, "status": "Ongoing",
+             "region": "미아동",
+             "created_at": (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds"),
+             "created_dt": datetime.now(timezone.utc) - timedelta(minutes=3),
+             "thumbnail": "", "boosted_at": None},
+        ]]
+        self.feed.fetch_region = lambda region, timeout=None: list(rows)
+        self.feed._regions = [{"id": 144, "name": "송천동", "gu": "강북구"}]
+        self.config.FEED_ENABLED = True
+        self.config.FEED_REGIONS_PER_CYCLE = 1
+        kid = self.db.add_keyword("스톤아일랜드", "", "", None, None)
+        self.db.execute("UPDATE keywords SET send_count=5 WHERE id=?", (kid,))
+        sent = []
+
+        def fake_send(article, keyword, **k):
+            sent.append((article["id"], keyword))
+            return {"detected_at": datetime.now(timezone.utc), "message_id": 4242}
+        self.poller.telegram.send_alert = fake_send
+
+        summary = self.poller.run_cycle()
+        ids = [s[0] for s in sent]
+        self.assertIn("/kr/buy-sell/feed-1/", ids, "the feed-only listing was not alerted")
+        self.assertNotIn("/kr/buy-sell/feed-2/", ids, "an off-keyword feed listing was alerted")
+        self.assertGreaterEqual(summary.get("feed_matched", 0), 1)
+        row = self.db.row("SELECT via, keyword FROM alerts WHERE article_id=? ORDER BY id DESC",
+                          ("/kr/buy-sell/feed-1/",))
+        self.assertEqual(row["via"], "feed")
+        self.assertEqual(row["keyword"], "스톤아일랜드")
+
+    def test_old_feed_listing_is_not_alerted(self):
+        self.daangn.fetch_articles = lambda query, timeout=None: []
+        old = datetime.now(timezone.utc) - timedelta(minutes=45)
+        self.feed.fetch_region = lambda region, timeout=None: [{
+            "id": "/kr/buy-sell/feed-old/", "url": "https://www.daangn.com/kr/buy-sell/feed-old/",
+            "title": "샤넬 클래식", "content": "", "price": 900000, "status": "Ongoing",
+            "region": "역삼동", "created_at": old.isoformat(timespec="seconds"), "created_dt": old,
+            "thumbnail": "", "boosted_at": None}]
+        self.feed._regions = [{"id": 144, "name": "송천동", "gu": "강북구"}]
+        kid = self.db.add_keyword("샤넬", "", "", None, None)
+        self.db.execute("UPDATE keywords SET send_count=5 WHERE id=?", (kid,))
+        sent = []
+        self.poller.telegram.send_alert = lambda a, k, **kw: sent.append(a["id"]) or {
+            "detected_at": datetime.now(timezone.utc), "message_id": 1}
+        self.poller.run_cycle()
+        self.assertNotIn("/kr/buy-sell/feed-old/", sent)
+
+
+if __name__ == "__main__":
+    unittest.main()

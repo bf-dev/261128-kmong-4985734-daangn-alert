@@ -252,12 +252,28 @@ def cmd_coverage(a):
         else:
             buckets["never_sent"].append(r)
     lags = [r["lag_seconds"] for r in buckets["sent"] if r["lag_seconds"] is not None]
+    # Discovery path split: `via` records the query that first saw the listing for that keyword.
+    # "feed" is the region sweep (app/feed.py), anything else is a keyword search query.
+    by_via: dict[str, dict] = {}
+    for r in db.rows("SELECT via, lag_seconds FROM alerts WHERE status='sent' AND sent_at >= ?",
+                     (since,)):
+        key = "feed" if r["via"] == "feed" else ("search" if r["via"] else "unknown")
+        d = by_via.setdefault(key, {"sent": 0, "lags": []})
+        d["sent"] += 1
+        if r["lag_seconds"] is not None:
+            d["lags"].append(r["lag_seconds"])
+    via_out = {k: {"sent": v["sent"], "lag_median_s": _pct(v["lags"], .5),
+                   "lag_p90_s": _pct(v["lags"], .9),
+                   "within_180s_pct": (round(100 * sum(1 for x in v["lags"] if x <= 180) / len(v["lags"]), 1)
+                                       if v["lags"] else None)}
+               for k, v in by_via.items()}
     out = {
         "since": since,
         "booted_at": booted,
         "app_version": config.APP_VERSION,
         "distinct_articles_created_in_window": len(by_id),
         "sent": len(buckets["sent"]),
+        "sent_by_via": via_out,
         "sent_within_180s": sum(1 for x in lags if x <= 180),
         "sent_lag_median_s": _pct(lags, .5),
         "sent_lag_p90_s": _pct(lags, .9),
@@ -270,6 +286,17 @@ def cmd_coverage(a):
         "matched_variants_since_boot": poller.STATE.matched_variant,
         "off_keyword_since_boot": poller.STATE.off_keyword,
         "cold_backlog_skipped": poller.STATE.cold_backlog,
+        "feed": {
+            "enabled": config.FEED_ENABLED,
+            "regions_per_cycle": config.FEED_REGIONS_PER_CYCLE,
+            "region_total": poller.STATE.feed_regions_total,
+            "cursor": poller.STATE.feed_cursor,
+            "regions_fetched_since_boot": poller.STATE.feed_regions,
+            "errors_since_boot": poller.STATE.feed_errors,
+            "items_since_boot": poller.STATE.feed_items,
+            "fresh_since_boot": poller.STATE.feed_fresh,
+            "matched_since_boot": poller.STATE.feed_matched,
+        },
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
@@ -564,6 +591,67 @@ def cmd_proxy_load(a):
     return out
 
 
+def cmd_feed_probe(a):
+    """Prove the region sweep path: fetch N regions and report freshness and keyword hits.
+
+    Read-only: it does not send, mark seen or touch the cursor.
+    """
+    from . import feed as feed_mod
+    regions = feed_mod.load_regions()
+    if not regions:
+        print(json.dumps({"ok": False, "error": "no regions loaded",
+                          "file": config.FEED_REGION_FILE}, ensure_ascii=False))
+        return 2
+    take = regions[:max(1, a.regions)]
+    keywords = [k["keyword"] for k in db.list_keywords(active_only=True)]
+    now = datetime.now(timezone.utc)
+    out = {"region_total": len(regions), "probed": [], "keywords": keywords}
+    for region in take:
+        t0 = time.time()
+        try:
+            arts = feed_mod.fetch_region(region)
+        except Exception as exc:
+            out["probed"].append({"region": region["name"], "error": str(exc)[:200]})
+            continue
+        fresh = [x for x in arts if daangn.fresh(x, config.ALERT_MAX_AGE_MIN, now)]
+        hits = []
+        for x in fresh:
+            for kw in keywords:
+                kind = daangn.match_kind(kw, x)
+                if kind:
+                    hits.append({"keyword": kw, "kind": kind, "title": x["title"][:60],
+                                 "age_s": round((now - x["created_dt"]).total_seconds()) if x["created_dt"] else None})
+                    break
+        ages = sorted((now - x["created_dt"]).total_seconds() for x in arts if x["created_dt"])
+        out["probed"].append({
+            "region": f'{region.get("gu")}/{region["name"]}', "region_id": region["id"],
+            "items": len(arts), "seconds": round(time.time() - t0, 2),
+            "fresh_30min": len(fresh),
+            "newest_age_s": round(ages[0]) if ages else None,
+            "keyword_hits": hits,
+        })
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_feed_status(_a):
+    """Region list size, sweep position and the feed counters since boot."""
+    from . import feed as feed_mod
+    regions = feed_mod.load_regions()
+    st = poller.STATE
+    print(json.dumps({
+        "enabled": config.FEED_ENABLED,
+        "regions_per_cycle": config.FEED_REGIONS_PER_CYCLE,
+        "region_file": config.FEED_REGION_FILE,
+        "region_total": len(regions),
+        "sample": regions[:3],
+        "cursor": db.kv_get("feed_cursor", "0"),
+        "since_boot": {"regions": st.feed_regions, "errors": st.feed_errors,
+                       "items": st.feed_items, "fresh": st.feed_fresh, "matched": st.feed_matched},
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="app.cli")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -593,6 +681,10 @@ def main(argv=None):
     c.add_argument("--keyword", default="")
     c.add_argument("--timeout", type=int, default=900)
     c.set_defaults(fn=cmd_wait_alert)
+    c = sub.add_parser("feed-probe", help="fetch N region feeds and report freshness/keyword hits")
+    c.add_argument("--regions", type=int, default=1)
+    c.set_defaults(fn=cmd_feed_probe)
+    sub.add_parser("feed-status").set_defaults(fn=cmd_feed_status)
     c = sub.add_parser("stats")
     c.add_argument("--minutes", type=int, default=60)
     c.set_defaults(fn=cmd_stats)

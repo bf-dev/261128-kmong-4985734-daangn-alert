@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.8.0")
+APP_VERSION = os.environ.get("APP_VERSION", "1.9.0")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -58,6 +58,23 @@ BASE_EVERY = max(1, _int("BASE_EVERY", 3))    # plain keyword query every N cycl
 QUERY_ROTATION = [x.strip() for x in os.environ.get(
     "QUERY_ROTATION", "백,옷,자켓,코트,신발,목걸이,반지,시계,정품").split(",") if x.strip()]
 FETCH_TIMEOUT = _int("FETCH_TIMEOUT_SEC", 15)
+
+# Region feed sweep (app/feed.py). The keyword search is relevance-ranked and ignores every
+# page/sort parameter (measured 2026-11-29: page/offset/cursor/sort/limit all return the same
+# ~270 ids), so a new listing Daangn ranks low is never seen by keyword polling. The per-구
+# buy-sell feed IS ordered by bump/creation time and returns ~270 listings (one request per
+# 시군구), so a rotating sweep of one 동 per 시군구 gives a near-live nationwide stream that the
+# keyword matcher filters. FEED_REGIONS_PER_CYCLE=0 disables the sweep.
+# Opt-in per deployment: the live env sets FEED_ENABLED=1 (tests and a bare local run stay
+# on the keyword search alone, so a unit test never reaches the network).
+FEED_ENABLED = os.environ.get("FEED_ENABLED", "0") not in ("0", "false", "no")
+FEED_REGIONS_PER_CYCLE = _int("FEED_REGIONS_PER_CYCLE", 70)
+FEED_URL = os.environ.get("FEED_URL", "https://www.daangn.com/kr/buy-sell/")
+FEED_REGION_FILE = os.environ.get(
+    "FEED_REGION_FILE", str(PROJECT_DIR / "app" / "data" / "regions.json"))
+# Sightings carried in the state snapshot. The table holds every listing the bot ever saw
+# (~40k rows after a day of nationwide feed polling), so the snapshot keeps the newest slice.
+SIGHTING_EXPORT_LIMIT = _int("SIGHTING_EXPORT_LIMIT", 60000)
 
 # Throttle control (app/throttle.py). Daangn rate-limits a single egress above a sustained
 # rate between ~1.4 req/s (clean for hours) and ~6 req/s (429 on every request within 4 min).
