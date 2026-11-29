@@ -31,10 +31,10 @@
   "telegram": {
     "botfactoryCode": "cr64ma6wjj",
     "token": "botfactory registry (never in files)",
-    "status": "blocked: customer account CREATE_BOT_BLOCKED; needs owner to create it on pokfulaam",
+    "status": "bot profile set 2026-11-29 (name 당근 키워드 알림봇, username neoworks_test_260930_bot on our build account); bot is now pointed at the customer chat, waiting for the customer to press 시작",
     "customerTelegramId": "8760309454",
     "customerTelegramUsername": "abc31121",
-    "runningWith": "Neoworks test bot @neoworks_test_260930_bot -> our chat 1122174433 until the real token exists",
+    "runningWith": "Neoworks test bot @neoworks_test_260930_bot (id 8995903940) sending to the CUSTOMER chat 8760309454; OPS_TELEGRAM_CHAT_ID stays 1122174433 for the watchdog. Until the customer presses 시작 the Bot API returns '400 chat not found' (handled: posts stay pending and retry)",
     "switchCommand": "scripts/switch-bot.sh <token> 8760309454 <bot username>"
   },
   "artifacts": {
