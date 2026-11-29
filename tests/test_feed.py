@@ -38,6 +38,21 @@ def art(slug, title, age_s=60, region="미아동"):
             "createdAt": created, "boostedAt": created, "region": {"name": region}}
 
 
+
+class FeedUrlTest(unittest.TestCase):
+    """The sweep must request the feed's final URL, never the /kr/buy-sell/ redirect.
+
+    2026-11-29: /kr/buy-sell/ 301s to /kr/search/buy-sell/ on a separate CloudFront
+    behaviour whose WAF rule answers a 0-byte 429 to some egresses (external-2/external-8)
+    while the same IP is served 200 by the direct path. One redirect hop per region is also
+    one wasted request out of the 3 req/s budget.
+    """
+
+    def test_feed_url_is_the_direct_search_path(self):
+        from app import config
+        self.assertIn("/kr/search/buy-sell/", config.FEED_URL)
+        self.assertNotIn("daangn.com/kr/buy-sell/", config.FEED_URL)
+
 class FeedParseTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

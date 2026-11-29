@@ -9,8 +9,8 @@ all return the identical ~270-285 id set; `category_id` is echoed in `currentFil
 does not change the set. So a brand-new listing that Daangn ranks low is invisible, and
 28 of the customer's 30 reported listings never appeared in ANY keyword query.
 
-The region feed (`/kr/buy-sell/`, region chosen by the `search_region` cookie, which is a
-plain base64 JSON of `{"regionId","regionName","countryCode"}`) is ordered by bump/creation
+The region feed (`/kr/search/buy-sell/`, region chosen by the `search_region` cookie, which is
+a plain base64 JSON of `{"regionId","regionName","countryCode"}`) is ordered by bump/creation
 time: its first items are seconds old, and one request returns the newest ~270 listings of ONE
 동 (neighborhood). Sweeping the 동 that carry the customer's brands therefore gives a near-live
 listing stream, which the 1.8.0 keyword matcher then filters per keyword.

@@ -75,7 +75,11 @@ FEED_REGIONS_PER_CYCLE = _int("FEED_REGIONS_PER_CYCLE", 70)
 # queue spends its requests where listings actually appear and the cold ceiling bounds the rest.
 FEED_REVISIT_MIN_SEC = _int("FEED_REVISIT_MIN_SEC", 180)
 FEED_REVISIT_MAX_SEC = _int("FEED_REVISIT_MAX_SEC", 2700)
-FEED_URL = os.environ.get("FEED_URL", "https://www.daangn.com/kr/buy-sell/")
+# The region feed is served by /kr/search/buy-sell/ directly. /kr/buy-sell/ only 301s there,
+# and that redirect hop is a separate CloudFront behaviour with its own WAF rule: on 2026-11-29
+# external-2 and external-8 (SMILESERV) got a 0-byte 429 on /kr/buy-sell/ while the very same
+# IP was served 200 by /kr/search/buy-sell/. Request the final URL, never the redirect.
+FEED_URL = os.environ.get("FEED_URL", "https://www.daangn.com/kr/search/buy-sell/")
 FEED_REGION_FILE = os.environ.get(
     "FEED_REGION_FILE", str(PROJECT_DIR / "app" / "data" / "regions.json"))
 # Sightings carried in the state snapshot. The table holds every listing the bot ever saw
