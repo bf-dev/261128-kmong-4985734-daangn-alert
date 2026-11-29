@@ -874,3 +874,134 @@ sends: 2 matched through the body instead of the title; one is a real Moncler "�
 body names 몽클레어, the other is an Arc'teryx hoodie whose body says "등산복계 에르메스" - a
 pre-existing content-match false positive (the old filter looked at content too), 1 in 193, not
 introduced by this build.
+
+## 1.9.0 / 1.9.1 (2026-11-29) discovery: the per-동 region feed sweep
+
+Task cfdce8c2. The customer reported 30 listings the bot never delivered; 28 of them never appeared
+in ANY keyword query. This section is what that turned out to be and what now runs.
+
+### (a) The keyword search has no paging at all (re-measured 2026-11-29 14:3xZ)
+
+`/kr/search/buy-sell/?q=<kw>&_data=routes/_buy-sell-shell` returns one relevance-ranked window of
+~270-285 listings (`buySellArticles`). For q=몽클레어 (282 ids), each of these returned the
+identical set: `page=2`, `pageNo=3`, `offset=270`, `sort=latest`, `orderBy=createdAt`,
+`lastCreatedAt=...`, `cursor=<last id>`, `category=1`. Two identical requests: 282/282 overlap. The
+only differences ever seen between variants (cursor 190/282, category 192/282 in one run) are the
+window churning between requests, not a param effect. Neither of the two reported misses is in the
+q=몽클레어 or q=스톤아일랜드 window at any setting. So a listing Daangn ranks low is invisible to
+keyword polling, period.
+
+### (b) The newest-first source that does exist
+
+```
+GET https://www.daangn.com/kr/buy-sell/
+    Cookie: search_region = base64({"regionId":"<id>","regionName":"<이름>","countryCode":"kr"})
+```
+SSR page; the listing array is `window.__remixContext` loaderData `routes/_buy-sell-shell`
+`buySellArticles` (parsed by `app/feed.py::parse_feed_html`, which handles a "]" inside a title).
+~264-290 listings per request, ordered by creation/끌올 time (the newest item is usually 30-600 s
+old). No paging, no sort parameter, no category parameter: 270 items is the whole window.
+
+- **Korean egress is required.** The cookie is only honoured from a KR IP. The container's own
+  egress is Oracle San Jose (US) and ignores it: every region then returns one pinned 서초4동 feed.
+  All sweep traffic goes through the house KR SOCKS proxies (`PROXIES` in the Coolify env).
+- **The feed is per 동, not per 구** (measured 2026-11-29 14:3xZ, pairwise id overlap of ~270-item
+  sets): 마포구 상암동/서교동 0/284, 강남구 역삼동/청담동 1/266, 수성구 범어동/신매동 6/269. Two
+  administrative splits of one neighborhood do share (역삼동/역삼1동 220/266). A 구 id or a 시 id
+  passed as regionId is NOT expanded: 강남구(381) returns exactly 역삼동's set. An earlier note in
+  this file claiming "one request per 구" was wrong; it was measured on 삼양동/송천동, which are two
+  adjacent 동 of 강북구 and share their area feed.
+- **It sees brand-new listings.** In a 7-minute gap, 23 of 23 listings created during the gap in 8
+  sampled 동 appeared in the next snapshot.
+
+### (c) 1.9.0 (pilot, deployed 14:09Z) and the error it carried
+
+1.9.0 swept **one representative 동 per 시군구** (204 regions, `regions.json`), matched every feed
+listing against all 16 keywords, and kept the 30-minute age cap. It worked (numbers in (e)) but, now
+that the feed is known to be per 동, that list covered roughly 1/30 of each 구. Both reported misses
+are in 강북구 (송천동 144, 삼양동 141) and neither was in the 1.9.0 list, which carried 번동 6045
+for 강북구. That is the structural reason they were never delivered.
+
+### (d) 1.9.1 (deployed 2026-11-29 15:00Z, commit a1edc65)
+
+- `app/data/regions.json` = **all 5,119 depth-3 regions** harvested from Daangn's own
+  `/kr/api/v1/regions/keyword` (3,857 동 + 1,262 읍/면; builder in
+  `/tmp/kmong-work/4985734-coverage/harvest_all.py`, disposable). Ordered metro first, then 동,
+  then 읍/면, so the first pass reaches the busiest neighborhoods first.
+- **Yield-adaptive due queue** (`app/feed.py::pick_due`, `revisit_sec`): every region is swept once,
+  then a region whose feed carried brand hits comes back after 3 min (>=8 hits), 6 min (>=3),
+  20 min (>=1), or the cold ceiling `FEED_REVISIT_MAX_SEC` (2700 s). `y` decays by one per revisit,
+  so a 동 that produced listings stays warm for a few sweeps. State is one kv JSON
+  (`feed_stats`, {id: {t: last sweep, y: hits}}). Nothing is ever idle: when nothing is due the
+  soonest-due regions are swept anyway.
+- Keyword search stays as the backstop (`VARIANT_SLOTS=1`, `BASE_EVERY=2`); the 30-minute cap, the
+  seen set, the 1.8.0 matcher, the customer's keyword rows and price filters, and the Telegram chat
+  id are untouched.
+- `app/state.py` export now carries `sightings` (newest `SIGHTING_EXPORT_LIMIT`, default 8,000) so
+  the first-appearance evidence survives a deploy; `sightings` are pruned with the seen set (7 d).
+- 82 tests (`tests/test_feed.py` covers the parser, the cookie, the scheduler, and a feed-only
+  listing becoming an alert with `via='feed'`).
+
+Simulation on the real 5,119-region list at 200 regions/110 s (`sim_queue.py`, 1.8 req/s, 6% of 동
+carrying brand listings): hot 동 every 9 min, warm every 26 min, cold every 51 min, nothing
+unswept.
+
+### (e) Measured on the live 1.9.0 pilot (36 min, 14:09:30-14:45:30Z)
+
+`/healthz` sampled 20x (`/tmp/kmong-work/4985734-coverage/healthz-samples.log`):
+
+| metric | value |
+|---|---|
+| alerts sent | 96, duplicate article ids 0, error rows 0 |
+| by path | feed 17 (18%), keyword search 79 |
+| alert lag feed / search | median 447 s / 372 s, p90 623 s / 699 s |
+| brand-new listings first seen | 99, first-sight lag median 348 s, p90 654 s |
+| requests | 1.52 req/s over 35.4 min, 0 throttled, 0 errors, 0 breaker opens, 2/2 egresses healthy |
+| cycles | 23 (92 s each), 100 regions/cycle, 2,634 region feeds (74/min), 201 feed→keyword matches |
+| alert latency max | 1,746 s (inside the 30-minute cap) |
+
+Two independent checks that the feed is not cosmetic:
+
+- Of the 17 alerts the feed delivered, only **3 are in their keyword's search window** at the end of
+  the window (263-286-item windows): 14 of 17 would not have been surfaced by keyword search.
+- Coverage audit of the window (103 brand-new listings first seen): 85 alerted; the 18 without a
+  send are 14 디올 cosmetics below the customer's own 55,555원 floor, a few body-text-only matches
+  filtered by the matcher, and one 몽클레르 조끼패딩 first sighted 26 minutes after posting that the
+  per-cycle send order did not reach before the cap.
+
+### (f) The two reported misses
+
+Both are 강북구 동, 144 송천동 and 141 삼양동. They were 0 seen / 0 sighting / 0 alert before and
+after the 1.9.0 pilot (the pilot list had 번동 6045, not their 동). Both are in the 1.9.1 list now.
+At 3.5 h old they had already rotated out of their own 동's 288-item feed window, so no sweep can
+alert them today; what 1.9.1 changes is that a future listing in those 동 is swept.
+
+### (g) Honest coverage limit
+
+5,119 regions at the ~1.5 req/s actually achieved is ~57 min for one uniform round, and
+`ALERT_MAX_AGE_MIN=30` means a listing first seen later than that is dropped. The queue is what makes
+this survivable: the 동 that carry the customer's brands (hot/warm) are revisited every 3-26 minutes,
+the cold tail every ~45-80. A brand listing in a cold 동 can still be missed. Closing that needs
+~3 req/s (a third Korean egress) or a longer feed age cap; both are owner decisions, not code.
+
+### (h) Ops, and two incidents this section exists to prevent
+
+- **`safe-deploy.sh` state export came back empty at 11 MB** (2026-11-29 15:47Z) because the server
+  gate truncates a large stdout: the new container booted with 0 keywords and sent nothing for six
+  minutes. The script now validates the export (parses, has keywords), falls back to the newest
+  snapshot under `~/neoworks/apps/gateway/artifacts/private/*/` (the app uploads one every 30 min),
+  and retries the import until `db-info` shows keywords. Keeping the snapshot at ~5 MB (8k sightings)
+  makes the export work through the gate again.
+- **Memory.** `FETCH_WORKERS=32` + `FEED_REGIONS_PER_CYCLE=200` got the gunicorn worker SIGKILLed
+  ("Perhaps out of memory") every ~2 minutes: 32 concurrent ~900 KB feed pages is too much for the
+  container. The stable setting (36 min clean, and again after the redeploy) is
+  `FETCH_WORKERS=16`, `FEED_REGIONS_PER_CYCLE=100`, `POLL_INTERVAL_SEC=15`. Do not raise both.
+- A 10 MB state import POSTed through the public URL can outlive the proxy (502) and OOM the worker;
+  the import itself takes ~10 s against the container port, and the script's retry covers it.
+
+### (i) Knobs
+
+`FEED_ENABLED` (1 live), `FEED_REGIONS_PER_CYCLE` (100), `FEED_REVISIT_MIN_SEC` (180),
+`FEED_REVISIT_MAX_SEC` (2700), `SIGHTING_EXPORT_LIMIT` (8000), `RATE_LIMIT_RPS` (2.0),
+`PROXIES` (p1,p3). Inspect: `python -m app.cli feed-status`, `feed-probe --regions N`,
+`coverage --minutes N`; `/healthz` `coverage.feed*`.
