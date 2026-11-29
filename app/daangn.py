@@ -30,6 +30,9 @@ _sessions_lock = threading.Lock()
 _rr = itertools.count()
 _stats_lock = threading.Lock()
 PROXY_STATS: dict[str, dict[str, int]] = {}
+# A single egress that Daangn refuses is taken out of the rotation for a cooldown instead of
+# tripping the global breaker, so one bad proxy does not pause a healthy spread.
+_quarantine: dict[str, float] = {}
 _sleep = time.sleep
 
 
@@ -74,8 +77,36 @@ def proxy_count() -> int:
     return len(config.PROXIES)
 
 
+def _label_for(idx: int) -> str:
+    return "direct" if config.PROXIES[idx] == "direct" else f"p{idx + 1}"
+
+
+def quarantine(label: str, seconds: float | None = None) -> None:
+    from . import config
+    with _stats_lock:
+        _quarantine[label] = time.time() + (seconds if seconds is not None else config.EGRESS_COOLDOWN_SEC)
+
+
+def quarantined() -> dict[str, int]:
+    """label -> seconds left in cooldown (only the live ones)."""
+    now = time.time()
+    with _stats_lock:
+        live = {k: int(v - now) for k, v in _quarantine.items() if v > now}
+        for k in [k for k, v in _quarantine.items() if v <= now]:
+            _quarantine.pop(k, None)
+    return live
+
+
+def healthy_egress_count() -> int:
+    live = set(quarantined())
+    n = proxy_count()
+    if not n:
+        return 0 if "direct" in live else 1
+    return sum(1 for i in range(n) if _label_for(i) not in live)
+
+
 def session_for_request() -> tuple[requests.Session, str]:
-    """Pick the next egress (round-robin) and this thread's session on it.
+    """Pick the next egress (round-robin over the healthy ones) and this thread's session.
 
     Returns (session, label); label is "direct" or "p1".."pN" (never the URL: health and
     logs must not carry proxy credentials).
@@ -83,13 +114,17 @@ def session_for_request() -> tuple[requests.Session, str]:
     proxies = config.PROXIES
     if not proxies:
         return _session_for((threading.get_ident(), 0), None), "direct"
-    idx = next(_rr) % len(proxies)
+    live = set(quarantined())
+    avail = [i for i in range(len(proxies)) if _label_for(i) not in live]
+    if not avail:                      # everything cooling down: let the breaker decide
+        avail = list(range(len(proxies)))
+    idx = avail[next(_rr) % len(avail)]
     entry = proxies[idx]
     if entry == "direct":
         # The "direct" marker puts this host's own egress into the rotation next to the
         # proxies, so a spread can use every egress that is proven clean at its own rate.
         return _session_for((threading.get_ident(), idx + 1), None), "direct"
-    return _session_for((threading.get_ident(), idx + 1), entry), f"p{idx + 1}"
+    return _session_for((threading.get_ident(), idx + 1), entry), _label_for(idx)
 
 
 def _bump(label: str, field: str) -> None:
@@ -171,8 +206,14 @@ def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, A
             lim.on_throttle()
             last_status = r.status_code
             if attempt + 1 >= attempts:
-                br.record_throttle()
-                raise ThrottledError(f"HTTP {r.status_code} after {attempts} attempts")
+                # This egress is refused: take it out of the rotation. Only when no healthy
+                # egress is left does it count against the global breaker.
+                quarantine(label)
+                if healthy_egress_count() == 0:
+                    br.record_throttle()
+                else:
+                    br.record_success()
+                raise ThrottledError(f"HTTP {r.status_code} after {attempts} attempts on {label}")
             delay = throttle.backoff_delay(
                 attempt, throttle.parse_retry_after(r.headers.get("Retry-After")))
             _sleep(delay)
@@ -193,6 +234,8 @@ def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, A
         lim.on_success()
         br.record_success()
         _bump(label, "ok")
+        with _stats_lock:
+            _quarantine.pop(label, None)   # a success proves the egress recovered
         break
     else:  # pragma: no cover - the loop always returns or raises
         raise LoaderError(f"HTTP {last_status}")

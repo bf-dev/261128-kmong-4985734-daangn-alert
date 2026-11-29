@@ -399,6 +399,8 @@ def healthz():
         "recentThrottles": lim.recent(),
         "breakerOpens": br.opened,
         "proxies": daangn.proxy_count(),
+        "healthyEgresses": daangn.healthy_egress_count(),
+        "egressQuarantine": daangn.quarantined(),
         "proxyStats": daangn.proxy_stats(),
     }
     return jsonify(body), (503 if stalled else 200)

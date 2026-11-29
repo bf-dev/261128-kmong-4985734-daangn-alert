@@ -53,6 +53,7 @@ class FakeSession:
 class FetchBackoffTests(unittest.TestCase):
     def setUp(self):
         self.sleeps = []
+        daangn._quarantine.clear()
         self.original_sleep = daangn._sleep
         self.original_session = daangn.session_for_request
         daangn._sleep = lambda s: self.sleeps.append(s)
@@ -65,7 +66,7 @@ class FetchBackoffTests(unittest.TestCase):
 
     def _session(self, responses):
         s = FakeSession(responses)
-        daangn.session_for_request = lambda: (s, "test")
+        daangn.session_for_request = lambda: (s, "direct")
         return s
 
     def test_429_retries_then_succeeds(self):
@@ -182,6 +183,40 @@ class BackoffTests(unittest.TestCase):
         self.assertEqual(throttle.parse_retry_after("5"), 5.0)
         self.assertIsNone(throttle.parse_retry_after(""))
         self.assertIsNone(throttle.parse_retry_after("not-a-date"))
+
+
+class EgressSpreadTests(unittest.TestCase):
+    def setUp(self):
+        self.orig = config.PROXIES
+        config.PROXIES = ["socks5h://u:p@10.0.0.1:1080", "socks5h://u:p@10.0.0.2:1080"]
+        daangn._quarantine.clear()
+
+    def tearDown(self):
+        config.PROXIES = self.orig
+        daangn._quarantine.clear()
+
+    def test_round_robin_over_all_healthy_egresses(self):
+        labels = {daangn.session_for_request()[1] for _ in range(20)}
+        self.assertEqual(labels, {"p1", "p2"})
+        self.assertEqual(daangn.healthy_egress_count(), 2)
+
+    def test_a_quarantined_egress_is_skipped(self):
+        daangn.quarantine("p1")
+        labels = {daangn.session_for_request()[1] for _ in range(20)}
+        self.assertEqual(labels, {"p2"})
+        self.assertEqual(daangn.healthy_egress_count(), 1)
+        self.assertIn("p1", daangn.quarantined())
+
+    def test_all_quarantined_still_returns_a_session(self):
+        daangn.quarantine("p1")
+        daangn.quarantine("p2")
+        self.assertEqual(daangn.healthy_egress_count(), 0)
+        self.assertIn(daangn.session_for_request()[1], {"p1", "p2"})
+
+    def test_expired_quarantine_comes_back(self):
+        daangn.quarantine("p1", seconds=-1)
+        self.assertEqual(daangn.healthy_egress_count(), 2)
+        self.assertEqual(daangn.quarantined(), {})
 
 
 class HealthzThrottleTests(unittest.TestCase):

@@ -73,6 +73,8 @@ BREAKER_PAUSE_SEC = _int("BREAKER_PAUSE_SEC", 180)
 # SOCKS5 endpoints to spread searches across (comma-separated URLs, credentials included).
 # Strictly an env value on the deploy host, never in the repo. Empty = one direct egress.
 PROXIES = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
+# A refused egress is skipped for this long rather than pausing the whole spread.
+EGRESS_COOLDOWN_SEC = _int("EGRESS_COOLDOWN_SEC", 120)
 ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings older than this
 SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)
 
