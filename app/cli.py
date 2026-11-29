@@ -320,7 +320,7 @@ def cmd_proxy_load(a):
     import threading
     queries = _probe_queries()
     rate = a.rps if a.rps > 0 else config.RATE_LIMIT_RPS
-    throttle.configure(rate=rate)
+    throttle.configure(rate=rate, burst_sec=a.burst_sec)
     counts = {"ok": 0, "throttled": 0, "schema": 0, "error": 0, "records": 0, "bad": 0}
     lock = threading.Lock()
     stop_at = time.time() + a.seconds
@@ -412,6 +412,7 @@ def main(argv=None):
     c.add_argument("--seconds", type=int, default=120)
     c.add_argument("--workers", type=int, default=24)
     c.add_argument("--rps", type=float, default=0)
+    c.add_argument("--burst-sec", type=float, default=4)
     c.set_defaults(fn=cmd_proxy_load)
     a = p.parse_args(argv)
     db.connect()

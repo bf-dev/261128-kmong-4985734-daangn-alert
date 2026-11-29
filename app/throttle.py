@@ -172,14 +172,15 @@ def breaker() -> Breaker:
 
 
 def configure(rate: float | None = None, min_rate: float | None = None,
-              threshold: int | None = None, pause_sec: float | None = None) -> None:
+              threshold: int | None = None, pause_sec: float | None = None,
+              burst_sec: float | None = None) -> None:
     """Replace the singletons (tests, or a probe that needs its own limits)."""
     global _limiter, _breaker
     with _init_lock:
         from . import config
         _limiter = RateLimiter(rate if rate is not None else config.RATE_LIMIT_RPS,
                                min_rate if min_rate is not None else config.RATE_LIMIT_MIN_RPS,
-                               burst_sec=config.RATE_LIMIT_BURST_SEC,
+                               burst_sec=burst_sec if burst_sec is not None else config.RATE_LIMIT_BURST_SEC,
                                recover_sec=config.RATE_RECOVER_SEC)
         _breaker = Breaker(threshold if threshold is not None else config.BREAKER_THRESHOLD,
                            pause_sec if pause_sec is not None else config.BREAKER_PAUSE_SEC)
