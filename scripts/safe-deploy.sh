@@ -51,8 +51,11 @@ if ! git -C "$PROJECT_DIR" diff --cached --quiet; then
   git -C "$PROJECT_DIR" -c user.name="Neoworks Engineer" -c user.email="engineer@neoworks.us" \
     commit -q -m "deploy: $(date -u +%Y-%m-%dT%H:%MZ)"
 fi
-git -C "$PROJECT_DIR" push -q origin main
-echo "pushed $(git -C "$PROJECT_DIR" rev-parse --short HEAD)"
+# Push the checked-out branch tip to main: Coolify builds origin/main, and a task worktree is on
+# its own branch (pushing the local `main` ref from there fails as non-fast-forward once main has
+# moved). From the live checkout (on main) this is exactly `push origin main`.
+git -C "$PROJECT_DIR" push -q origin HEAD:main
+echo "pushed $(git -C "$PROJECT_DIR" rev-parse --short HEAD) -> origin/main"
 
 say "2/6 make sure the import token is in the Coolify env"
 [ -s "$TOKENFILE" ] || { echo "missing $TOKENFILE" >&2; exit 1; }
