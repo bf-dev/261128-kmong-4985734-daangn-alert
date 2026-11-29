@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS stats (
     sent       INTEGER NOT NULL DEFAULT 0,
     errors     INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS sightings (
+    article_id    TEXT PRIMARY KEY,
+    keyword       TEXT,
+    created_at    TEXT,
+    first_seen_at TEXT NOT NULL,
+    lag_seconds   REAL,
+    boosted_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sightings_seen ON sightings(first_seen_at);
 """
 
 
@@ -211,6 +220,35 @@ def bump_send_count(kid: int) -> None:
     execute("UPDATE keywords SET send_count=send_count+1 WHERE id=?", (kid,))
 
 
+def upsert_keyword_snapshot(k: dict[str, Any]) -> int:
+    """Insert/update a keyword from a state snapshot, keeping its id, created_at and send_count.
+
+    A redeploy replaces the whole database, and the previous import re-created every keyword with
+    send_count 0, which made each keyword look new (cold start) and produced a backfill burst on
+    2026-11-29. The id is kept as well, so seen/alerts keyword_id references stay valid.
+    """
+    name = str(k.get("keyword") or "").strip()
+    if not name:
+        return 0
+    existing = row("SELECT id FROM keywords WHERE keyword=?", (name,))
+    values = (k.get("exclude", ""), k.get("regions", ""), k.get("price_min"), k.get("price_max"),
+              int(k.get("active", 1)), k.get("created_at") or iso(), int(k.get("send_count") or 0))
+    if existing:
+        execute("UPDATE keywords SET exclude=?, regions=?, price_min=?, price_max=?, active=?,"
+                " created_at=?, send_count=? WHERE id=?",
+                values + (existing["id"],))
+        return int(existing["id"])
+    kid = k.get("id")
+    if kid and not row("SELECT 1 FROM keywords WHERE id=?", (kid,)):
+        execute("INSERT INTO keywords(id, keyword, exclude, regions, price_min, price_max, active,"
+                " created_at, send_count) VALUES(?,?,?,?,?,?,?,?,?)",
+                (int(kid), name) + values)
+        return int(kid)
+    execute("INSERT INTO keywords(keyword, exclude, regions, price_min, price_max, active,"
+            " created_at, send_count) VALUES(?,?,?,?,?,?,?,?)", (name,) + values)
+    return int(row("SELECT id FROM keywords WHERE keyword=?", (name,))["id"])
+
+
 # --- seen / alerts -------------------------------------------------------
 
 def is_seen(article_id: str) -> bool:
@@ -295,6 +333,27 @@ def bump_stat(day: str, field: str, n: int = 1) -> None:
 
 def alerts_since(ts_iso: str) -> list[sqlite3.Row]:
     return rows("SELECT * FROM alerts WHERE sent_at >= ? ORDER BY id ASC", (ts_iso,))
+
+
+# --- sightings (first-appearance lag) ------------------------------------
+
+def known_sighting_ids() -> set[str]:
+    return {r["article_id"] for r in rows("SELECT article_id FROM sightings")}
+
+
+def record_sighting(article_id: str, keyword: str, created_at: str | None,
+                    lag_seconds: float | None, boosted_at: str | None) -> None:
+    execute("INSERT OR IGNORE INTO sightings(article_id, keyword, created_at, first_seen_at,"
+            " lag_seconds, boosted_at) VALUES(?,?,?,?,?,?)",
+            (article_id, keyword, created_at, iso(), lag_seconds, boosted_at))
+
+
+def sightings_since(ts_iso: str) -> list[sqlite3.Row]:
+    return rows("SELECT * FROM sightings WHERE first_seen_at >= ? ORDER BY first_seen_at ASC", (ts_iso,))
+
+
+def prune_sightings(days: int = 7) -> None:
+    execute("DELETE FROM sightings WHERE first_seen_at < ?", (iso(utcnow() - timedelta(days=days)),))
 
 
 # --- kv ------------------------------------------------------------------

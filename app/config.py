@@ -30,8 +30,8 @@ STATE_IMPORT_TOKEN = os.environ.get("STATE_IMPORT_TOKEN", "").strip()
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
 
 # Polling
-POLL_INTERVAL = _int("POLL_INTERVAL_SEC", 22)      # seconds between cycles (~ per keyword)
-FETCH_WORKERS = _int("FETCH_WORKERS", 8)           # parallel keyword requests per cycle
+POLL_INTERVAL = _int("POLL_INTERVAL_SEC", 30)      # seconds between cycles (measured from cycle end)
+FETCH_WORKERS = _int("FETCH_WORKERS", 12)          # parallel keyword requests per cycle
 # Each keyword is searched with its own text plus these suffixes. Daangn returns one ranked
 # window of ~270 listings per query and ignores every filter/sort/page parameter, so a listing
 # that ranks low is simply absent; a narrower query ("샤넬 가방") ranks the same listing high in
@@ -57,6 +57,19 @@ SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)
 # Alerting guards
 COLD_START_MIN = _int("COLD_START_MIN", 10)        # first poll of a keyword: only this recent
 MAX_SENDS_PER_CYCLE = _int("MAX_SENDS_PER_CYCLE", 15)
+# A keyword that has never sent anything only alerts on listings created after it was added, so
+# adding a keyword (or restoring state on a fresh container) can never dump the existing backlog.
+COLD_WINDOW_ONLY = os.environ.get("COLD_WINDOW_ONLY", "1") not in ("0", "false", "no")
+# Daangn's 끌올 (bump) keeps the original createdAt and sets boostedAt. A bumped listing older than
+# this is a repost of an existing post, not a new one, so it is marked seen without an alert.
+REPOST_SKIP = os.environ.get("REPOST_SKIP", "1") not in ("0", "false", "no")
+REPOST_MIN_AGE_MIN = _int("REPOST_MIN_AGE_MIN", 10)
+
+# Stall detection. The poller thread is monitored by a separate thread, because a crashed or
+# hung poller stops evaluating its own watchdog (2026-11-29: 65 minutes with no cycle at all
+# while /healthz kept answering 200).
+STALL_CYCLE_SEC = _int("STALL_CYCLE_SEC", 240)     # cycle older than this = stalled
+HEALTH_MAX_AGE_SEC = _int("HEALTH_MAX_AGE_SEC", 300)  # /healthz answers 503 past this age
 
 # Watchdog thresholds
 STALL_MINUTES = _int("STALL_MINUTES", 90)          # no fresh listing at all across keywords

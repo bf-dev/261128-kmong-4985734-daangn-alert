@@ -127,6 +127,47 @@ def cmd_stats(a):
     return 0 if out["duplicate_article_ids"] == 0 and out["alerts_older_than_window"] == 0 else 3
 
 
+def _pct(vals, p):
+    if not vals:
+        return None
+    v = sorted(vals)
+    k = (len(v) - 1) * p
+    lo, hi = int(k), min(int(k) + 1, len(v) - 1)
+    return round(v[lo] + (v[hi] - v[lo]) * (k - lo), 1)
+
+
+def cmd_sight_stats(a):
+    """First-appearance lag: createdAt -> the first cycle that saw the id in ANY query.
+
+    This is the only honest measure of how fast a new listing can be alerted, because it does
+    not depend on filters, the send budget or the alert age cap.
+    """
+    import statistics as st
+    since = (datetime.now(timezone.utc) - timedelta(minutes=a.minutes)).isoformat(timespec="seconds")
+    rows_ = db.sightings_since(since)
+    lags = [r["lag_seconds"] for r in rows_ if r["lag_seconds"] is not None]
+    boosted = [r["lag_seconds"] for r in rows_ if r["boosted_at"] and r["lag_seconds"] is not None]
+    plain = [r["lag_seconds"] for r in rows_ if not r["boosted_at"] and r["lag_seconds"] is not None]
+    out = {
+        "window_minutes": a.minutes,
+        "first_sightings": len(rows_),
+        "n": len(lags),
+        "median_s": round(st.median(lags), 1) if lags else None,
+        "p90_s": _pct(lags, .9), "p95_s": _pct(lags, .95),
+        "pct_le_120": round(100 * sum(x <= 120 for x in lags) / len(lags), 1) if lags else None,
+        "pct_le_180": round(100 * sum(x <= 180 for x in lags) / len(lags), 1) if lags else None,
+        "pct_le_300": round(100 * sum(x <= 300 for x in lags) / len(lags), 1) if lags else None,
+        "boosted": {"n": len(boosted), "median_s": round(st.median(boosted), 1) if boosted else None,
+                    "share_pct": round(100 * len(boosted) / len(lags), 1) if lags else None},
+        "plain": {"n": len(plain), "median_s": round(st.median(plain), 1) if plain else None,
+                  "p90_s": _pct(plain, .9), "pct_le_180": round(100 * sum(x <= 180 for x in plain) / len(plain), 1) if plain else None},
+        "app_version": config.APP_VERSION,
+        "booted_at": db.kv_get("booted_at"),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_artifacts_test(_a):
     res = artifacts.report_sync("daangn-alert-devnote",
                                 "deploy smoke test from the container\n" + artifacts.diagnostics())
@@ -211,6 +252,9 @@ def main(argv=None):
     c = sub.add_parser("stats")
     c.add_argument("--minutes", type=int, default=60)
     c.set_defaults(fn=cmd_stats)
+    c = sub.add_parser("sight-stats")
+    c.add_argument("--minutes", type=int, default=60)
+    c.set_defaults(fn=cmd_sight_stats)
     c = sub.add_parser("backup")
     c.add_argument("--out", required=True)
     c.set_defaults(fn=cmd_backup)

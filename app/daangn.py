@@ -125,6 +125,9 @@ def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, A
             "created_dt": parse_dt(a.get("createdAt")),
             "region": str((a.get("region") or {}).get("name") or "").strip(),
             "thumbnail": str(a.get("thumbnail") or "").strip(),
+            # 끌올 (bump): the seller pushed an existing post back up. createdAt stays the
+            # original, so a bumped listing looks old at first sight.
+            "boosted_at": a.get("boostedAt"),
         })
     return out
 
@@ -181,6 +184,20 @@ ALIASES = {
     "생로랑": ["saint laurent", "ysl"], "펜디": ["fendi"], "버버리": ["burberry"],
     "발렌시아": ["balenciaga"],
 }
+
+
+def is_repost(article: dict[str, Any], now: datetime, min_age_min: int) -> bool:
+    """A bumped (끌올) listing whose original createdAt is older than min_age_min.
+
+    The customer wants new posts, so a repost of something posted 20 minutes ago is not an
+    alert; it is marked seen and dropped. A bump within the first few minutes still alerts.
+    """
+    if not article.get("boosted_at"):
+        return False
+    created = article.get("created_dt")
+    if not created:
+        return False
+    return (now - created) > timedelta(minutes=min_age_min)
 
 
 def keyword_hit(keyword: str, article: dict[str, Any]) -> bool:

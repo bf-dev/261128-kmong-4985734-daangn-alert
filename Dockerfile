@@ -19,8 +19,11 @@ COPY wsgi.py ./
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]
 EXPOSE 8080
+# /livez only: a stalled poller must not make Docker restart the container (its database is
+# not on a volume, so a restart loses state until safe-deploy imports it). /healthz is the
+# deep check used by our own monitoring and answers 503 when the poller stalls.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+  CMD curl -fsS http://127.0.0.1:8080/livez || exit 1
 
 # One worker: the polling loop and the watchdog live in this process as threads.
 CMD ["gunicorn", "--workers", "1", "--threads", "8", "--timeout", "90", \

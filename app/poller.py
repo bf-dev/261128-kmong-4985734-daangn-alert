@@ -29,11 +29,15 @@ _stop = threading.Event()
 _send_fail_streak = 0
 _attempts: dict[str, int] = {}
 _device_lock = threading.Lock()
+_sighted: set[str] | None = None          # article ids already in the sightings table
 
 
 class State:
     def __init__(self) -> None:
         self.started_at = db.iso()
+        self.started_epoch = time.time()
+        self.last_cycle_epoch: float | None = None   # monotonic-ish marker for the stall monitor
+        self.cycle_started_epoch: float | None = None
         self.last_cycle_at: str | None = None
         self.last_cycle_ms: int = 0
         self.last_error: str | None = None
@@ -55,6 +59,46 @@ class State:
 
 
 STATE = State()
+
+
+def _parse_dt_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def record_sightings(keywords: list[Any], merged: dict[int, list[dict[str, Any]]], now_epoch: float) -> int:
+    """Store the first cycle that saw each article id, with the age it already had.
+
+    Written once per id, so the table stays small; used by `cli sight-stats` to separate our
+    polling delay from Daangn's own index lag.
+    """
+    global _sighted
+    if _sighted is None:
+        try:
+            _sighted = db.known_sighting_ids()
+        except Exception:
+            _sighted = set()
+    by_id = {kw["id"]: kw["keyword"] for kw in keywords}
+    fresh: list[str] = []
+    for kid, rows_ in merged.items():
+        for a in rows_:
+            aid = a.get("id")
+            if not aid or aid in _sighted:
+                continue
+            created = a.get("created_dt")
+            lag = (now_epoch - created.timestamp()) if created else None
+            try:
+                db.record_sighting(aid, by_id.get(kid, ""), a.get("created_at"), lag, a.get("boosted_at"))
+            except Exception:
+                continue
+            _sighted.add(aid)
+            fresh.append(aid)
+    return len(fresh)
 
 
 def _iso_between(ts: str | None, minutes: int) -> bool:
@@ -94,16 +138,18 @@ def run_cycle() -> dict[str, Any]:
     STATE.cycles += 1
     STATE.alerts_cycle = 0
     summary: dict[str, Any] = {"alerts": 0, "keywords": 0, "fetch_errors": 0, "schema_errors": 0,
-                                "off_keyword": 0}
+                                "off_keyword": 0, "reposts": 0}
 
     if not global_enabled():
         STATE.last_cycle_at = db.iso()
+        STATE.last_cycle_epoch = time.time()
         return summary
 
     keywords = db.list_keywords(active_only=True)
     STATE.keywords_polled = len(keywords)
     if not keywords:
         STATE.last_cycle_at = db.iso()
+        STATE.last_cycle_epoch = time.time()
         STATE.last_cycle_ms = int((time.time() - started) * 1000)
         return summary
 
@@ -145,6 +191,10 @@ def run_cycle() -> dict[str, Any]:
         rows = merged[kw["id"]]
         results.append((kw, rows if rows else errors.get(kw["id"], [])))
 
+    # First-appearance tracking: the lag from a listing's createdAt to the first cycle that saw it
+    # in ANY query. This is what separates "our polling is slow" from "Daangn's index is slow".
+    record_sightings(keywords, merged, time.time())
+
     summary["keywords"] = len(keywords)
     if summary["fetch_errors"] == len(jobs):
         STATE.failed_cycles += 1
@@ -157,6 +207,14 @@ def run_cycle() -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     send_blocked = False
     candidates: list[tuple[Any, dict[str, Any]]] = []
+    # A keyword that has never alerted anything only matches listings created after it was added
+    # (or after the state was restored), so a fresh container or a new keyword cannot backfill.
+    cold_cutoff: dict[int, datetime | None] = {}
+    for kw in keywords:
+        cutoff = None
+        if config.COLD_WINDOW_ONLY and not kw["send_count"]:
+            cutoff = _parse_dt_iso(kw["created_at"])
+        cold_cutoff[kw["id"]] = cutoff
 
     for kw, res in results:
         if isinstance(res, Exception):
@@ -182,6 +240,14 @@ def run_cycle() -> dict[str, Any]:
                 age = (now - article["created_dt"]).total_seconds() if article.get("created_dt") else 0
                 if age > config.COLD_START_MIN * 60:
                     continue
+            cutoff = cold_cutoff.get(kw["id"])
+            if cutoff and article["created_dt"] < cutoff:
+                continue
+            # A bumped (끌올) listing whose original post is old is a repost, not a new listing.
+            if config.REPOST_SKIP and daangn.is_repost(article, now, config.REPOST_MIN_AGE_MIN):
+                db.mark_seen(article["id"], kw["id"], kw["keyword"], article.get("created_at") or "")
+                summary["reposts"] = summary.get("reposts", 0) + 1
+                continue
             candidates.append((kw, article))
 
     # Newest first: when the window holds a backlog, the freshest post wins the send budget.
@@ -251,6 +317,7 @@ def run_cycle() -> dict[str, Any]:
     STATE.schema_errors = summary["schema_errors"]
     STATE.fetch_errors = summary["fetch_errors"]
     STATE.last_cycle_at = db.iso()
+    STATE.last_cycle_epoch = time.time()
     STATE.last_cycle_ms = int((time.time() - started) * 1000)
     evaluate_watchdog(summary)
     return summary
@@ -289,6 +356,40 @@ def raise_incident(kind: str, detail: str) -> None:
     artifacts.report("daangn-alert-watchdog", text)
     _ops_alert(text.replace("[당근 알림 watchdog]", "[당근 알림 봇 점검 필요]"))
     db.mark_incident_reported(iid)
+
+
+def cycle_age_seconds() -> float | None:
+    """Seconds since the last completed cycle (or since boot, before the first one)."""
+    base = STATE.last_cycle_epoch if STATE.last_cycle_epoch is not None else STATE.started_epoch
+    return time.time() - base
+
+
+def monitor_stalls() -> None:
+    """Independent stall watchdog.
+
+    The cycle watchdog can only judge a cycle that finishes. On 2026-11-29 every cycle crashed
+    before the end and nothing fired for 65 minutes, so this thread watches the clock instead:
+    no completed cycle for STALL_CYCLE_SEC raises an incident even if the poller thread is dead,
+    blocked on a socket, or looping on an exception.
+    """
+    while not _stop.wait(20):
+        try:
+            check_stall()
+        except Exception:
+            pass
+
+
+def check_stall() -> bool:
+    """Raise a loop_stalled incident when no cycle has completed for STALL_CYCLE_SEC."""
+    age = cycle_age_seconds()
+    if age is None or age <= config.STALL_CYCLE_SEC:
+        return False
+    raise_incident(
+        "loop_stalled",
+        f"no cycle completed for {int(age)}s (limit {config.STALL_CYCLE_SEC}s); "
+        f"last_error={STATE.last_error} failed_cycles={STATE.failed_cycles} "
+        f"cycles={STATE.cycles} last_cycle={STATE.last_cycle_at}")
+    return True
 
 
 def evaluate_watchdog(summary: dict[str, Any]) -> None:
@@ -337,6 +438,7 @@ def run_forever() -> None:
     last_summary = 0.0
     # First cycle right away, then on the interval.
     while not _stop.is_set():
+        STATE.cycle_started_epoch = time.time()
         try:
             run_cycle()
         except Exception as exc:  # never let the loop die
@@ -382,6 +484,7 @@ def start_background() -> None:
         STATE.telegram_ok = False
         STATE.telegram_error = f"getMe: {exc}"
     artifacts.report("daangn-alert-log", "boot\n" + summary_text())
+    threading.Thread(target=monitor_stalls, name="stall-monitor", daemon=True).start()
     threading.Thread(target=run_forever, name="poller", daemon=True).start()
 
 

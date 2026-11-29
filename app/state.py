@@ -59,16 +59,11 @@ def import_state(data: dict[str, Any], replace: bool = False) -> dict[str, int]:
     if replace:
         db.execute("DELETE FROM keywords")
     for k in kws:
-        out["keywords"] += 1
-        existing = db.row("SELECT id FROM keywords WHERE keyword=?", (k.get("keyword"),))
-        if existing:
-            db.update_keyword(existing["id"], exclude=k.get("exclude", ""), regions=k.get("regions", ""),
-                              price_min=k.get("price_min"), price_max=k.get("price_max"),
-                              active=int(k.get("active", 1)))
-        else:
-            kid = db.add_keyword(k.get("keyword", ""), k.get("exclude", ""), k.get("regions", ""),
-                                 k.get("price_min"), k.get("price_max"))
-            db.update_keyword(kid, active=int(k.get("active", 1)))
+        # Keeps id, created_at and send_count: a re-created keyword with send_count 0 looked like
+        # a cold start and its whole backlog was alerted (2026-11-29), and seen/alerts rows point
+        # at the old id.
+        if db.upsert_keyword_snapshot(k):
+            out["keywords"] += 1
     cutoff = datetime.now(timezone.utc) - timedelta(days=config.SEEN_RETENTION_DAYS)
     for s in data.get("seen") or []:
         try:

@@ -360,17 +360,22 @@ def settings_chat_test():
 
 # --- machine endpoints ---------------------------------------------------
 
+@app.get("/livez")
+def livez():
+    """Process liveness only: the container healthcheck must not restart a stalled app
+    (its database is not on a volume, so a restart loses state until safe-deploy imports it)."""
+    return jsonify({"ok": True})
+
+
 @app.get("/healthz")
 def healthz():
     st = poller.STATE
-    age = None
-    if st.last_cycle_at:
-        try:
-            age = int((datetime.now(timezone.utc) - datetime.fromisoformat(st.last_cycle_at)).total_seconds())
-        except ValueError:
-            pass
+    age = int(poller.cycle_age_seconds()) if poller.cycle_age_seconds() is not None else None
+    # A poller that stopped cycling is not healthy even when the web process answers: on
+    # 2026-11-29 /healthz said ok for an hour while no cycle ran.
+    stalled = age is not None and age > config.HEALTH_MAX_AGE_SEC
     body = {
-        "ok": True,
+        "ok": not stalled,
         "app": "daangn-keyword-alert",
         "version": config.APP_VERSION,
         "customerId": config.CUSTOMER_ID,
@@ -382,7 +387,7 @@ def healthz():
         "telegram": {"ok": st.telegram_ok, "bot": st.bot_username, "error": st.telegram_error},
         "lastError": st.last_error,
     }
-    return jsonify(body)
+    return jsonify(body), (503 if stalled else 200)
 
 
 @app.get("/api/status")

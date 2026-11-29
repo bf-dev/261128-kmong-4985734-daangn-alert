@@ -49,7 +49,10 @@ class CycleSmokeTest(unittest.TestCase):
             return [dict(fresh)] if "샤넬" in query else []
 
         self.daangn.fetch_articles = fake_fetch
-        self.db.add_keyword("샤넬", "", "", None, None)
+        kid = self.db.add_keyword("샤넬", "", "", None, None)
+        # Established keyword: a keyword with send_count 0 is cold and only matches listings
+        # created after it was added (test_state_and_stall covers that rule).
+        self.db.execute("UPDATE keywords SET send_count=3 WHERE id=?", (kid,))
         sent = []
         def fake_send(article, keyword, **k):
             sent.append((article["id"], keyword))
