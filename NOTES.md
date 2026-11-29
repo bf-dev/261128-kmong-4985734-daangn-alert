@@ -710,3 +710,36 @@ The customer could not log into the settings page (「아이디나 비번 틀리
   a 20-card flush with a stale pre-cycle heartbeat advances the heartbeat between the first and
   last send and stays far below the 240s limit at the last send. 62 tests pass.
 - Version **1.7.2** (`app/config.py` default and the Coolify env `APP_VERSION`).
+
+### 1.7.2 deploy + verification (2026-11-29 12:32-12:39Z)
+
+- Deployed `safe-deploy.sh`: pushed **6213ed1**, Coolify deployment
+  **q0unx9fpheiauf2ftya2dyst** finished 11:33:04Z, container `running:healthy`, `version 1.7.2`.
+  State carried: export `17 keywords` at 12:32:19Z, import `{"alerts":1000,"keywords":17,"seen":2978}`
+  (seen/alerts and per-keyword `send_count` preserved, not reset).
+- **Delivery is in the group.** `TELEGRAM_CHAT_ID=-1005724008405` (env, no kv override). After the
+  deploy 27 cards were sent with `photo=1`, `status=sent`, **message_id 9-35** (a fresh per-chat
+  sequence for the group; the private chat had been at 3641-3648). **0 error rows**, **0 rows with a
+  private-range message_id (>=100)** in the post-import window: no duplicates to the private chat.
+- **Photo/destination proof (server-side, non-invasive):** `forwardMessage` from
+  `from_chat_id=-1005724008405, message_id=35` to the ops chat returned `ok` with `has_photo:true`
+  (ops msg 3684); the same id from the private chat `8760309454` returned "message to forward not
+  found", i.e. id 35 exists only in the group. The send used `sendPhoto` with the caption and the
+  two inline buttons (`build_keyboard`; a button-400 falls back to the URL button, never text-only).
+- The deploy-gap backlog drained in one flush and Telegram 429'd the burst (`telegram.rateLimited`
+  incremented once); the app backed off and retried, and `telegram.error` returned to `null` with
+  no dropped cards. `/healthz` 11:38:43Z: `{"ok":true,"version":"1.7.2","keywords":14,"cycles":6,
+  "alertsTotal":33,"lastError":null,"telegram":{"ok":true,"error":null,"rateLimited":1}}`.
+- **Stall fix proven on the deployed image** (throwaway DATA_DIR, send stubbed, scaled limit=1s):
+  20-card flush, `flush_wall_sec 5.02` (>> 1s limit), `max_heartbeat_age_at_send 0.0`,
+  `check_stall_after_flush false`, `incidents []`. A flush of any real length keeps the heartbeat
+  fresh because it is touched at every send and every fetch result; `loop_stalled` can only fire
+  when no send/fetch progress happens for `STALL_CYCLE_SEC`, which an active flush never does.
+  `app/poller.py` in the container shows `touch_progress` at 178/198/250/375.
+- **Keyword count is moving because the customer is editing live, not because of the deploy.**
+  The customer (Chrome through the Worker+Caddy, app sees 100.75.26.121) was on the settings page
+  during the deploy: access log shows `POST /keywords/add`, `POST /keywords/10/update`,
+  `POST /keywords/11/delete`, `POST /keywords/13/update`, `POST /keywords/16/delete`,
+  `POST /keywords/15/delete`, `POST /keywords/add`, and `POST /account/password`. So the live count
+  went 18 (task snapshot) -> 17 (export) -> about 14 active now. That is the customer's own
+  curation; the state itself (seen 2978, alerts 1000, send_count continuation) was preserved.
