@@ -538,3 +538,87 @@ to the rsync/cat data-copy path.
   the 3rd send was retried (`rateLimited 1`, attempts {}); a 32-minute-old listing was neither
   sent nor marked seen.
 - Login: GET /login 200, POST admin 302 -> /, settings 200 (41 KB, 로그아웃, version 1.7.0).
+
+## 2026-11-29 10:40-10:50Z: delivery prep for order 7764719 (task 697dc5a0)
+
+Operating state at the time: 1.7.0 live, 18 keywords, TELEGRAM_CHAT_ID=8760309454 (customer,
+has NOT pressed 시작), OPS_TELEGRAM_CHAT_ID=1122174433. Every send fails with
+`400 Bad Request: chat not found`; last successful send 08:13:54Z, 119 error rows since
+08:15:39Z, and **0 new `seen` rows in the last 30 min** (the 1.7.0 fix holds: a failed send
+never marks seen). `/healthz` ok, cycles advancing, no stall, no throttle.
+
+### Admin login and password reset
+
+- The login form POSTs `username` + `password` to /login with no CSRF and answers 302 -> / on
+  success (200 with `아이디 또는 비밀번호가 맞지 않습니다` on failure); the settings page then
+  returns 200 with `로그아웃` and the version.
+- The hash the app checks is `_password_hash()` in `app/web.py`: **DB kv `admin_password_hash`
+  first, then the env `ADMIN_PASSWORD_HASH`**. Before this run the kv row did not exist, so the
+  env hash was in use.
+- Reset 2026-11-29 10:42Z: generated a 20-char random password, hashed with
+  `werkzeug.security.generate_password_hash(pw, method="pbkdf2:sha256:260000")` (the same method
+  the in-app change does), wrote it with a one-off `ssh server-gate exec <app> python - < script`
+  call (`db.kv_set("admin_password_hash", ...)`, verified read-back), AND updated
+  `ADMIN_PASSWORD_HASH` in `/tmp/kmong-work/4985734-daangn-alert/env.coolify` and applied it with
+  `nw-deploy env --file ... --runtime-only` (env bulk PATCH upserts, it does not restart the app;
+  healthz and the cycle counter were unchanged afterwards). Verified: old password -> rejected,
+  new password -> 302 -> settings 200.
+- The password value is given to the customer only (engineer RESULT -> delivery message). The
+  hash is not a credential: it lives in the Coolify env and in the DB kv, and `state.export_state`
+  includes kv, so safe-deploy carries the new hash across every redeploy. **Never put the password
+  in this file, a commit, or a memory.**
+- `ssh server-gate exec <app> python - < script.py` works for one-off in-container code (stdin
+  script); arguments after `-` arrive as argv and must not contain spaces (a pbkdf2 hash has none).
+
+### Backlog at 1.7.0 (measured, not estimated)
+
+Probe (read-only copy of run_cycle's job fan-out: 90 queries, base + 4 rotating variants, then the
+same fresh/keyword_hit/seen/matches/repost filters) at 10:39:47Z:
+
+- **122 candidate cards pending**, created 10:09:56Z-10:38:01Z, ages 106s-1791s (max 29.9 min).
+  Per keyword: 구찌 22, 버버리 21, 샤넬 17, 디올 15, 프라다 9, 에르메스 7, 루이비통 7, 발렌시아가 5,
+  생로랑 5, 몽클레르 3, 펜디 3, 보테가 2, 셀린느 2, 고야드 2, 로에베 1, 발렌시아 1; 0 fetch errors.
+- Normal cycle cap `MAX_SENDS_PER_CYCLE=15`; with more than 15 pending one cycle flushes up to
+  `BACKLOG_FLUSH_MAX_SENDS=150` oldest-first inside a `BACKLOG_FLUSH_MAX_SEC=210` guard.
+- Age: `ALERT_MAX_AGE_MIN=30`, re-checked immediately before every send (flush compares against
+  the cycle-start clock). `tests/test_poller_cycle.py::test_aged_out_listing_is_not_flushed` and
+  `tests/test_core.py::test_fresh_window` cover it; 58 tests pass.
+- Therefore the first successful send after 시작 delivers the whole visible 30-minute window in
+  one flush: about 120 cards in ~2-3 minutes at the 0.6s pacing, then the steady ~5 cards/min
+  measured before the chat broke (45-61 sent per 10 min, 07:00-08:13Z).
+- Risk if Telegram 429s that burst: the cycle stops after a second 429 and the rest stay
+  retryable, but the oldest of them can age past 30 min before the next cycle.
+
+### One real card sent to the ops chat (production send path)
+
+`telegram.send_alert(article, "샤넬", chat_id="1122174433")` (the function `app/cli.py send-card`
+calls) with the newest live listing at 10:40:48Z:
+
+- message_id **3396**, photo true, chat 1122174433. Listing: 샤넬 카프스킨 화이트 블랙 스니커즈,
+  1,700,000원, 삼성동, created 10:33:54Z (6 min before send), 413.9s lag.
+- Confirmed the message exists and carries photo + caption + both inline buttons with
+  `editMessageReplyMarkup` on that message id (ok:true, has_photo true).
+- Screenshot: `/tmp/kmong-work/4985734-delivery/telegram-card-3396.png`. **It is a render of the
+  exact delivered payload** (photo bytes, `build_caption` text, `build_keyboard` rows) in a
+  Telegram-style phone frame, not a capture of a Telegram client: this host holds no Telegram user
+  session, and the ops chat is a private chat. The API message id is the delivery proof; the PNG
+  is what the customer will see.
+
+### Artifacts API
+
+`cli artifacts-test` inside the container at 10:44:23Z: `{"status":200,"body":
+{"success":true,"data":{"id":"b0866f27-9825-48d1-803e-d19808049633","matched":true,
+"customerId":"dfb4c137-b41f-4e33-a513-e34884be6c9e"}}}`. `artifacts-check 4985734` shows the row
+`daangn-alert-devnote 2026-11-29T10:44:33` plus the 30-minute `daangn-alert-log` /
+`daangn-alert-state` rows (newest 10:24:52Z; the state file on disk 1.39 MB at 10:24:52Z).
+`cli state-upload` only queues the upload in a thread and the CLI process exits, so it is not a
+reliable one-off trigger; the periodic 30-minute upload is.
+
+### Bot status
+
+`getChat 8760309454` still answers `400 Bad Request: chat not found` at 10:40Z: the customer has
+not pressed 시작 on `https://t.me/neoworks_test_260930_bot`. `getMe` is the bot
+@neoworks_test_260930_bot (id 8995903940), name 당근 키워드 알림봇. Do not change
+TELEGRAM_CHAT_ID and do not "fix" the chat-not-found error: it disappears when they press 시작.
+The watchdog posts a `telegram_failing` incident to the ops chat every 30 minutes while this
+lasts (newest 10:29:55Z), which is expected.
