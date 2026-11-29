@@ -458,3 +458,26 @@ If the spread is ever revisited: keep `RATE_LIMIT_RPS` = sum of each egress's pr
 (1.4-1.5 here), expect the two SMILESERV endpoints to stay blocked, and watch
 `/healthz` `proxyStats` / `egressQuarantine`. The proxy URLs (credentials included) live only
 in `/tmp/kmong-work/4985734-daangn-alert/env.wide` and the Coolify runtime env, never in git.
+
+## 2026-11-29 send-path hardening (switching the bot to the customer)
+
+The app now runs on the customer chat id `TELEGRAM_CHAT_ID=8760309454` (customer `@abc31121`);
+`OPS_TELEGRAM_CHAT_ID` stays `1122174433` so the watchdog still reaches us. Until the customer
+presses 시작 the Bot API answers `400 Bad Request: chat not found`, which is expected.
+
+Two bugs fixed in `app/poller.py` (commit e7d77a0):
+
+- `run_cycle` did `_send_fail_streak += 1` with no `global`, so the FIRST failed Telegram send
+  raised `UnboundLocalError` and killed the cycle before the error alert row was written. Adding
+  `global _send_fail_streak` fixed it; before this a customer who had not pressed 시작 would have
+  produced a crashing, unrecorded send loop.
+- A destination-chat error no longer burns the per-article `_attempts` cap (5 attempts ≈ 2.5 min).
+  Such a post stays unseen and is retried, so listings found between the chat-id switch and the
+  customer pressing 시작 still go out instead of being skipped for the life of the process.
+- `telegram.ok` in `/healthz` is now BOT health (getMe / 401), not the last send result: a `chat
+  not found` sends the error to `telegram.error` but leaves `ok` true, so a not-yet-started chat
+  does not read as "the bot is broken".
+
+Note: a listing that is only found while the chat is unreachable can still be dropped by the
+pre-existing repost rule (`REPOST_MIN_AGE_MIN`=10) if it resurfaces more than 10 min after it was
+created, independent of Telegram. Bottega-style posts under that age stay pending and send.
