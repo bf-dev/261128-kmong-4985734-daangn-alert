@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.9.2")
+APP_VERSION = os.environ.get("APP_VERSION", "1.9.3")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -68,6 +68,14 @@ FETCH_TIMEOUT = _int("FETCH_TIMEOUT_SEC", 15)
 # Opt-in per deployment: the live env sets FEED_ENABLED=1 (tests and a bare local run stay
 # on the keyword search alone, so a unit test never reaches the network).
 FEED_ENABLED = os.environ.get("FEED_ENABLED", "0") not in ("0", "false", "no")
+# 1.9.3 budget (measured 2026-11-29): a cycle is
+#   period = (requests_per_cycle - rate*RATE_LIMIT_BURST_SEC) / rate + POLL_INTERVAL + overhead,
+# so a small per-cycle batch spends a growing share of the budget on the fixed ~18 s of sleep and
+# send phase, and the feed rate falls below RATE_LIMIT_RPS. At 100 regions + 24 keyword requests
+# that overhead left the country-wide revisit at 1731 s (10.5% of 동 past the 1560 s cold
+# ceiling). The live env therefore runs 150 regions/cycle at 4.4 req/s (1.1 per egress, inside the
+# measured 1.4/IP clean ceiling): predicted revisit ~1430-1500 s, i.e. inside the 30-minute alert
+# cap with margin. Raising the batch is what converts the idle tail back into sweep capacity.
 FEED_REGIONS_PER_CYCLE = _int("FEED_REGIONS_PER_CYCLE", 70)
 # Yield-adaptive revisit: a region whose last feed carried >=1 brand hit comes back in ~20 min,
 # >=3 in ~6 min, >=8 at the floor; a region that never does waits the ceiling. 5,119 regions with
