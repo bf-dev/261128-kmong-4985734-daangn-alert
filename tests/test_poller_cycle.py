@@ -89,6 +89,7 @@ class CycleSmokeTest(unittest.TestCase):
         self.poller.telegram.send_alert = failing_send
         self.poller._attempts.clear()
         self.poller._send_fail_streak = 0
+        self.poller.STATE.telegram_ok = True  # as set by a successful getMe at boot
         summary = self.poller.run_cycle()
         return summary
 
@@ -104,6 +105,8 @@ class CycleSmokeTest(unittest.TestCase):
                          "a chat-unreachable error must not burn the per-article attempt budget")
         row = self.db.rows("SELECT status FROM alerts WHERE article_id=? ORDER BY id DESC LIMIT 1", (aid,))
         self.assertEqual(row[0]["status"], "error")
+        self.assertTrue(self.poller.STATE.telegram_ok,
+                        "a destination-chat error must not flag the bot itself as unhealthy")
 
     def test_generic_send_error_still_counts_toward_cap(self):
         from app import telegram

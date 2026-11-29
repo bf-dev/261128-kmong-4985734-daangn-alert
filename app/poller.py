@@ -333,10 +333,15 @@ def run_cycle() -> dict[str, Any]:
             result = telegram.send_alert(article, kw["keyword"], chat_id=chat_id())
         except Exception as exc:
             _send_fail_streak += 1
-            STATE.telegram_ok = False
+            chat_bad = _chat_unreachable(exc)
+            # telegram_ok is BOT health (getMe at boot, a 401 flips it). A destination-chat error
+            # (customer has not pressed 시작 yet) is recorded in telegram_error but must not read
+            # as "the bot is broken" on /healthz.
+            if not chat_bad:
+                STATE.telegram_ok = False
             STATE.telegram_error = str(exc)[:300]
             db.bump_stat(_today(), "errors")
-            if not _chat_unreachable(exc):
+            if not chat_bad:
                 with _device_lock:
                     _attempts[aid] = _attempts.get(aid, 0) + 1
             db.record_alert(via=via.get(kw["id"], {}).get(aid), article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
