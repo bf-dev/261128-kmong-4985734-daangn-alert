@@ -205,6 +205,34 @@ class SendPath20261129Test(unittest.TestCase):
         self.assertEqual(summary.get("flush"), 20)
         self.assertTrue(all(self.db.is_seen(a["id"]) for a in arts))
 
+    def test_long_flush_refreshes_stall_heartbeat(self):
+        """A flush that runs for minutes must keep the stall heartbeat fresh, not fire loop_stalled.
+
+        2026-11-29 11:14:37Z: a 245s flush cycle crossed STALL_CYCLE_SEC (240s) while /healthz
+        stayed 200 and every cycle was healthy, so a false loop_stalled incident was written.
+        The heartbeat must advance at each send during the flush, not only when the cycle ends.
+        """
+        stale = self.poller.time.time() - (self.config.STALL_CYCLE_SEC + 30)
+        self.poller.STATE.last_cycle_epoch = stale
+        seen_epochs = []
+
+        def send(a, kw, **k):
+            seen_epochs.append(self.poller.STATE.last_cycle_epoch)
+            self.poller.time.sleep(0.005)
+            self.sent.append(a["id"])
+            return {"detected_at": datetime.now(timezone.utc), "message_id": 1}
+
+        arts = [self._art("/kr/buy-sell/hermes-hb-%02d/" % i, i) for i in range(20)]
+        self._run(arts, send=send)
+        self.assertEqual(len(seen_epochs), 20)
+        self.assertGreater(seen_epochs[0], stale,
+                           "the cycle start did not refresh the heartbeat")
+        self.assertGreater(seen_epochs[-1], seen_epochs[0],
+                           "the heartbeat did not advance during the flush")
+        # At the last send the heartbeat is a fraction of a second old, far below the 240s limit,
+        # so the monitor thread cannot read a long flush as `loop_stalled`.
+        self.assertLess(self.poller.time.time() - seen_epochs[-1], self.config.STALL_CYCLE_SEC)
+
     def test_aged_out_listing_is_not_flushed(self):
         arts = [self._art("/kr/buy-sell/hermes-flush2-%02d/" % i, i) for i in range(20)]
         old = self._art("/kr/buy-sell/hermes-too-old/", 31)

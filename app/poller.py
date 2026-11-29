@@ -175,12 +175,27 @@ def chat_id() -> str:
     return db.kv_get("telegram_chat_id", "") or config.TELEGRAM_CHAT_ID
 
 
+def touch_progress() -> None:
+    """Refresh the stall heartbeat while a cycle is actively making progress.
+
+    The stall monitor used to measure only completed cycles, so a legitimate backlog-flush
+    cycle (a 210s send budget plus the fetch phase, i.e. ~245s) crossed STALL_CYCLE_SEC (240s)
+    and wrote a false `loop_stalled` incident on 2026-11-29 11:14:37Z while /healthz stayed 200
+    and every cycle was healthy. A flush is progress, not a stall. Touching this marker at each
+    real progress point (a fetch result, a send attempt) keeps the heartbeat fresh for as long
+    as the cycle is doing work; a genuinely wedged poller stops touching it and still trips
+    STALL_CYCLE_SEC, and /healthz still turns 503 at HEALTH_MAX_AGE_SEC.
+    """
+    STATE.last_cycle_epoch = time.time()
+
+
 # --- one cycle -----------------------------------------------------------
 
 def run_cycle() -> dict[str, Any]:
     global _send_fail_streak
     started = time.time()
     STATE.cycles += 1
+    touch_progress()          # a cycle that just began is live, not stalled
     STATE.alerts_cycle = 0
     summary: dict[str, Any] = {"alerts": 0, "keywords": 0, "fetch_errors": 0, "schema_errors": 0,
                                 "off_keyword": 0, "reposts": 0}
@@ -232,6 +247,7 @@ def run_cycle() -> dict[str, Any]:
     via: dict[int, dict[str, str]] = {kw["id"]: {} for kw in keywords}
     errors: dict[int, Exception] = {}
     for (kw, query), fut in zip(jobs, futures):
+        touch_progress()      # each returned result is progress; a slow fetch phase is not a stall
         try:
             rows = fut.result(timeout=config.FETCH_TIMEOUT + 20)
             seen_here = via[kw["id"]]
@@ -356,6 +372,7 @@ def run_cycle() -> dict[str, Any]:
     for kw, article in candidates[:send_budget]:
         if send_blocked:
             break
+        touch_progress()      # a long flush sends for minutes; keep the stall heartbeat fresh
         if flush_deadline is not None and time.monotonic() > flush_deadline:
             summary["flush_deferred"] = summary.get("flush_deferred", 0) + 1
             break

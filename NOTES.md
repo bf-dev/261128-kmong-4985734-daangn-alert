@@ -666,3 +666,47 @@ The customer could not log into the settings page (「아이디나 비번 틀리
   credential error and records `login failed ip=... attempts=1/8`; `unlock-login` cleared it.
 - `/healthz`: `ok true, version 1.7.1, keywords 18, lastError null, throttled false`.
 - **The password survived this redeploy**, which is the proof that the export/import path carries it.
+
+## 1.7.2 (2026-11-29) Telegram group delivery + stall-heartbeat fix
+
+### Delivery target moved to the customer's Telegram group
+
+- **New `TELEGRAM_CHAT_ID` = `-1005724008405`**, chat title **「키알2」**, type **supergroup**.
+  The bot `@neoworks_test_260930_bot` (id 8995903940, on our build account pokfulaam) is a
+  **member and then administrator** of it; the customer's two accounts are in the group.
+- **Old value (for rollback): `TELEGRAM_CHAT_ID=8760309454`**, the customer `@abc31121`
+  (first_name 원준햄) private chat. The customer pressed /start there at 11:08Z, so the private
+  chat was reachable and receiving cards up to the 11:22:21Z container restart. Switch back only
+  by editing `/tmp/kmong-work/4985734-daangn-alert/env.coolify` and running safe-deploy again.
+- `OPS_TELEGRAM_CHAT_ID=1122174433` is UNCHANGED: the watchdog still reaches us, never the group.
+- How the group was found (getUpdates from inside the container, token read from the env and never
+  printed): `getWebhookInfo` showed **no webhook** (`url: ""`), so `getUpdates` worked directly and
+  no `deleteWebhook` was needed. Pending updates (11) proved:
+  - update **17262069** `my_chat_member` chat **-1005724008405** supergroup 「키알2」:
+    `old_status: left -> new_status: member` (the bot was added), 2026-11-29T11:21:47Z.
+  - update **17262070**: `new_chat_members` includes `[8995903940, neoworks_test_260930_bot,
+    당근 키워드 알림봇]`.
+  - update **17262073** `my_chat_member`: `member -> administrator` (bot promoted).
+  - Four `/start@neoworks_test_260930_bot` messages in -1005724008405 (updates 17262071/072/074/075/076).
+- The app never calls getUpdates (send-only), so the switch is an env change only: no webhook to
+  unwind, no polling offset to manage. `chat_id()` reads kv `telegram_chat_id` first (never set
+  here) then the env, so the new env value is what every send path uses.
+
+### False `loop_stalled` fixed: the stall monitor measures progress, not only completed cycles
+
+- Incident 2026-11-29 11:14:37Z: a backlog-flush cycle ran **245s** (BACKLOG_FLUSH_MAX_SEC=210
+  send budget + the fetch phase) and wrote `loop_stalled` ("no cycle completed for 245s, limit
+  240s") while `/healthz` stayed 200 and every cycle was healthy. `last_cycle_epoch` was only set
+  at the END of a cycle, so a legitimate long flush looked identical to a wedged poller.
+- Fix (`app/poller.py::touch_progress`): the stall heartbeat `STATE.last_cycle_epoch` is now
+  refreshed at each real progress point, not just at cycle end:
+  - the start of `run_cycle`,
+  - every returned fetch result in the collection loop,
+  - every send iteration in the (possibly long) flush loop.
+  A genuinely wedged poller stops touching it and still trips `STALL_CYCLE_SEC`; `/healthz` still
+  turns 503 at `HEALTH_MAX_AGE_SEC`. Config is unchanged (`STALL_CYCLE_SEC=240`,
+  `HEALTH_MAX_AGE_SEC=300`), so the healthz 503 threshold keeps its margin.
+- Regression test `tests/test_poller_cycle.py::SendPath20261129Test::test_long_flush_refreshes_stall_heartbeat`:
+  a 20-card flush with a stale pre-cycle heartbeat advances the heartbeat between the first and
+  last send and stays far below the 240s limit at the last send. 62 tests pass.
+- Version **1.7.2** (`app/config.py` default and the Coolify env `APP_VERSION`).

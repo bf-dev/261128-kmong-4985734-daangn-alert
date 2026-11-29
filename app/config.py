@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.7.1")
+APP_VERSION = os.environ.get("APP_VERSION", "1.7.2")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
