@@ -352,3 +352,109 @@ sustained rate somewhere between ~1.4 req/s (the 1.4.0 config, clean for hours) 
 within ~4 min). Meeting 3 min needs either that rate (blocked) or an architectural change: add a
 429-backoff guard first, then test a middle cadence (all 9 windows at a slower interval that keeps
 the average near ~1.5-2 req/s). Future work; not shippable blind.
+
+## 2026-11-29 06:57-08:05Z: throttle resilience (1.5.0) + proxy spread test (1.6.0) -> final 1.6.1
+
+### Why: the wide-config 429 spiral
+
+The 06:28Z wide attempt drew HTTP 429 on every request after ~4 min and the poller had no
+429 handling, so each cycle re-fired all 162 queries, the allowance never recovered, and one
+throttle burst became `all 162 search requests failed` for ~6 minutes. 1.5.0 fixes that.
+
+### Phase 1 design (app/throttle.py, 47 tests)
+
+- **RateLimiter** (token bucket): caps the average at `RATE_LIMIT_RPS` (default 1.6) with a
+  burst allowance of `rate * RATE_LIMIT_BURST_SEC`. On a 429/403 it halves the rate and drains
+  the allowance; after `RATE_RECOVER_SEC` (60s) clean it recovers 5%/success up to the base.
+- **Breaker**: after `BREAKER_THRESHOLD` (8) consecutive throttled requests it pauses polling
+  for `BREAKER_PAUSE_SEC` (180s). While open, `run_cycle` completes empty: the cycle clock stays
+  fresh, `/healthz` answers `ok:true` with `throttled:true` and `throttledUntil`, and no
+  `all requests failed` / `empty_results` incident fires. `MAX_ATTEMPTS` bounded retries
+  (3) with exponential backoff + jitter, `Retry-After` honoured. A throttle is now a
+  `ThrottledError`, never a generic failure.
+- `/healthz` adds `throttled`, `throttledUntil`, `throttledCycles`, `ratePerSec`,
+  `rateLimitBase`, `recentThrottles`, `breakerOpens`, `proxies`, `healthyEgresses`,
+  `egressQuarantine`, `proxyStats`.
+- Resuming after a pause is safe: `ALERT_MAX_AGE_MIN=30` plus the re-check right before send,
+  so no backlog flood (verified: after the 06:28 outage every catch-up alert was <30 min old).
+
+**Phase 1 verification (1.5.0, proven config + RATE_LIMIT_RPS=2.0, live 07:03Z):** 21 cycles
+in ~21 min, 1446 requests ok / 0 errors / 0 throttles, `lastCycleSecondsAgo` <= 55 always,
+127 alerts, 0 duplicate ids, 0 alerts older than 30 min, max sighting gap 126s (limit 240).
+Lag n=66: median 185.8s, p90 502.3, p95 594.7, 25.8% <=120 / 48.5% <=180 / 68.2% <=300;
+created->first-seen 165.8s, first-seen->send 17.0s. Fresh posts (created after boot) n=35:
+median 156.9s, 62.9% <=180s.
+
+### Phase 2: house SOCKS5 fleet survey (2026-11-29 07:05-07:29Z)
+
+Only 4 of the 8 house nodes were reachable (external-3/4/5/7 down, as the proxies skill says).
+All 4 exit in Korea. One healthy fetch: 345-361 KB, 268-278 ids.
+
+| endpoint | egress ISP | warm seq median | 90s at ~0.3 rps | retest after cooldown |
+|---|---|---|---|---|
+| p1 100.106.186.29 | Amazon (Incheon) | 3.34s | 30/30 HTTP 200 | 200 |
+| p2 100.95.175.9 | SMILESERV | 3.30s | 133/133 HTTP 429 | still 429 |
+| p3 100.101.255.71 | SK Broadband (Seoul) | 2.93s | 28/28 HTTP 200 | 200 |
+| p4 100.75.14.80 | SMILESERV | 3.26s | 133/133 HTTP 429 | still 429 |
+
+**p2/p4 are hard-blocked by Daangn**, not cooling down: 429 at 0.1-0.8s even at <0.2 rps ten
+minutes after any load. p1/p3 serve full pages. Lesson: a single sequential session is
+latency-bound at ~0.25-0.35 rps (3-4s per request), so a "1.5 rps" sequential probe actually
+measures ~0.3 rps; concurrency is required to reach a rate.
+
+### Phase 3: wide config over 3 egresses (1.6.0, live 07:31:15Z)
+
+Config: `VARIANT_SLOTS=8 BASE_EVERY=1 FETCH_WORKERS=24 POLL_INTERVAL_SEC=10 RATE_LIMIT_RPS=4.2
+RATE_LIMIT_BURST_SEC=15 PROXIES=<p1>,<p3>,direct` (labels p1, p2, direct; p2 = 100.101.255.71).
+162 queries/cycle, round-robin per request, 54 per egress per cycle, ~40-50s cycle.
+
+**25+ min result: clean.** cycles 40, 5346 requests (1782 per egress), **0 x 429, 0 x 403,
+0 x 5xx, 0 errors**, no quarantine, breaker 0, rate stayed 4.2, 135 alerts, 0 duplicates,
+0 older than 30 min, max sighting gap 103s.
+
+Fresh-post latency, n=136 alerts over 26 min (T0 07:31:15Z):
+
+| metric | 1.4.0 baseline (n=356) | 1.5.0 proven cfg (n=66 / fresh 35) | 1.6.0 wide 3-egress (n=136 / fresh 110) |
+|---|---|---|---|
+| median | 208.9s | 185.8s / 156.9s | **201.3s / 186.7s** |
+| p90 | 463.1s | 502.3 / 358.2 | 473.8 / 434.7 |
+| p95 | 521.5s | 594.7 / 429.3 | 506.9 / 486.7 |
+| max | 605.0s | 619.2 / 440.2 | 623.6 |
+| <=120s | 27.0% | 25.8 / 37.1 | 22.1 / 25.5 |
+| <=180s | 43.3% | 48.5 / 62.9 | 42.6 / 48.2 |
+| <=300s | 68.0% | 68.2 / 77.1 | 69.9 / 76.4 |
+| created->first-seen | 197.7s | 165.8 / 149.3 | 177.5s |
+| first-seen->send | 12.0s | 17.0 / 11.0 | 9.0s |
+
+**The median did NOT get under 180s** (186.7s on fresh posts; 48.2% <=180s). 1.96x the windows
+at 3x the rate bought ~10% discovery (-20s) over the baseline, because Daangn's own index lag
+(`createdAt` -> first appearance in ANY ranked window, ~150-180s) dominates. 1.4.0 and 1.5.0
+sent 36-40 alerts per 10 min with zero errors; the wide config sent ~50 with zero errors, so
+the extra rate buys volume coverage, not freshness.
+
+Two design lessons from the probes:
+- The first 10-min probe wedged: every 429 from the two blocked proxies halved the *global*
+  rate (6 -> 0.15 in seconds), so `acquire()` starved all workers and the run never finished.
+  Fixed in `3c391c5`: with more than one egress a refusal records a throttle without cutting
+  the global rate, and `143a097` takes the refused egress out of the rotation for
+  `EGRESS_COOLDOWN_SEC` (120s). `a6b67a1` scales the limiter to the healthy share so the
+  survivors are not over-driven.
+- `PROXIES` accepts a literal `direct` entry, so this host's own egress can join a spread
+  next to the SOCKS endpoints. Labels are positional: with `PROXIES=<a>,<b>,direct` they are
+  p1, p2, direct.
+
+### Final config (1.6.1) and why
+
+Reverted to the proven single-egress config: `VARIANT_SLOTS=4 BASE_EVERY=2 FETCH_WORKERS=12
+POLL_INTERVAL_SEC=30 STALL_CYCLE_SEC=240 HEALTH_MAX_AGE_SEC=300 RATE_LIMIT_RPS=2.0`, no
+`PROXIES`. Reasons: the wide spread was clean but ~20s better at best on fresh posts while
+tripling the request load on a public endpoint and depending on two shared house proxies that
+Daangn already hard-blocks at the sibling endpoints (p2/p4). The 3-minute median is not
+reachable from our side; Daangn's index lag is the wall. The throttle guard is what makes the
+proven config safe under any future burst: a 429 storm now pauses for 3 minutes and resumes
+clean instead of going dark for 6 minutes.
+
+If the spread is ever revisited: keep `RATE_LIMIT_RPS` = sum of each egress's proven rate
+(1.4-1.5 here), expect the two SMILESERV endpoints to stay blocked, and watch
+`/healthz` `proxyStats` / `egressQuarantine`. The proxy URLs (credentials included) live only
+in `/tmp/kmong-work/4985734-daangn-alert/env.wide` and the Coolify runtime env, never in git.
