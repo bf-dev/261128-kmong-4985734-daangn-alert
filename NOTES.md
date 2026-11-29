@@ -1189,3 +1189,54 @@ task dir; the numbers below are authoritative).
 | cgroup memory.peak | 402.7 MB | (see RESULT) |
 | worker RssAnon | 285 MB | 99 MB at boot |
 | OOM kills | 0 (but at the edge) | 0 |
+
+## 1.9.3 (2026-11-29) sweep margin under the alert cap (task 117a3387)
+
+Config-only capacity change, commit **617fba6** (APP_VERSION + a budget comment in
+`app/config.py`), Coolify deployment **novpqv94ochfkztdc85hfoov** (finished 20:15:33Z), via
+`scripts/safe-deploy.sh` (import `{"alerts":1000,"keywords":16,"seen":4036,"sightings":4000}`).
+Alert content, matching, keywords, per-keyword filters, dedup, chat id and `ALERT_MAX_AGE_MIN` are
+untouched.
+
+### Why the revisit sat at ~1730 s (the cycle model)
+
+A cycle is `period = (R - rate * RATE_LIMIT_BURST_SEC) / rate + POLL_INTERVAL + overhead`, with
+`R` = feed regions + ~24 keyword requests. At 100 regions the token-bucket burst refills during the
+~15 s sleep, so every cycle carries ~18 s of sleep + send phase that the feed never uses. Measured
+on 1.9.2 from `feed_stats` stamps: 52 cycles, **33.9 s per 100 regions**, 3.69 req/s achieved of
+4.0, feed 2.99 regions/s, national interval **1731 s**, 10.5% of regions past the 1560 s cold
+ceiling. Raising the batch alone (4.0 rps, 150 regions) predicts ~1585 s, so a small rate rise is
+needed too. No 5th KR egress exists (proxy pool: only external-1/2/6/8 alive).
+
+### Live config (env.coolify)
+
+`RATE_LIMIT_RPS=4.4` (was 4.0; **1.1 req/s per egress**, under the 1.4/IP clean ceiling),
+`FEED_REGIONS_PER_CYCLE=150` (was 100), `APP_VERSION=1.9.3`. Everything else unchanged
+(`FETCH_WORKERS=16`, `POLL_INTERVAL_SEC=15`, `RATE_LIMIT_BURST_SEC=15`, `VARIANT_SLOTS=1`,
+`BASE_EVERY=2`, `FEED_REVISIT_MAX_SEC=1560`, `MALLOC_ARENA_MAX=2`, 4 `PROXIES`).
+Rollback (last known good): `env.coolify.bak-20261129T201401Z` in the task work dir has
+4.0 / 100 / 1.9.2; copy it over `env.coolify` and run safe-deploy.
+
+### Measured (deploy 20:15Z, window 20:18-21:13Z)
+
+| | 1.9.2 (4.0 rps, 100/cycle) | 1.9.3 (4.4 rps, 150/cycle) |
+|---|---|---|
+| cycle | 33.9 s / 100 regions | 41.4 s / 150 regions |
+| achieved req/s total / per egress | 3.69 / 0.92 | 4.09 / 1.02 |
+| feed regions/s | 2.99 | 3.54 |
+| national revisit interval median / p90 / max | 1721 / 1755 / 1767 s | **1454 / 1468 / 1576 s** |
+| region age (feed_stats) max | 1735-1751 s | 1407-1470 s |
+| regions over 1560 / 1620 / 1800 s | 10.5% / 6.7% / 0% | **0% / 0% / 0%** |
+| cgroup memory.peak / current | 215.8 / ~190 MB | 218.8 / ~184-204 MB |
+| OOM kills | 0 | 0 |
+| throttles / errors / breaker / quarantine | 0 | 0 |
+
+Interval is measured as two `feed_stats` snapshots (`t` per region) and the difference for each
+region swept in both. First full pass after boot took ~1470 s (queue starts empty because
+`feed_stats` is not carried by the state import).
+
+### If more margin is ever needed
+
+The next lever is per-cycle size again, not workers: 200 regions at 4.4 rps predicts ~1380 s, at
+~+10-15 MB peak (the feed is streamed since 1.9.2). Do not raise `FETCH_WORKERS` (32 workers OOMed
+at 1.9.1) and do not take per-egress rate past ~1.1 without a measured run.
