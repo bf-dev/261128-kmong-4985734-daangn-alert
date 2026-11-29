@@ -16,7 +16,8 @@ scripts/safe-deploy.sh            # export state -> push -> Coolify build -> POS
 Never run a bare `nw-deploy deploy` for this app: the container has no persistent volume, and a
 redeploy without the state import starts with an empty database (see NOTES.md "Delivery /
 persistence"). Recover a lost state with `cli state-export` from the last good container, or with
-the newest `daangn-alert-state` artifact (`artifacts-check 4985734`), then
+the newest usable `daangn-alert-state` artifact (non-empty keywords; `scripts/select_snapshot.py`
+picks it, `artifacts-check 4985734` lists them), then
 `curl -X POST https://daangn-alert.neoworks.us/api/state/import -H "X-State-Token: $(cat
 ~/.config/daangn-4985734/state-token)" -H 'Content-Type: application/json' --data-binary @state.json`.
 `task_deploy` does not apply here either: it runs `server-deploy`, which needs a folder of this

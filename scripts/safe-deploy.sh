@@ -45,15 +45,20 @@ else
   # A large snapshot (the export carries the newest sightings) can come back empty or truncated
   # through the server gate: that is exactly how 1.9.1 first deployed with an empty DB and sent
   # nothing for six minutes on 2026-11-29. The uploader keeps every snapshot it uploaded, so fall
-  # back to the newest one on disk instead of deploying without state.
-  echo "live export failed or was empty; falling back to the newest uploaded snapshot"
-  STATE=$(ls -t "$HOME"/neoworks/apps/gateway/artifacts/private/*/*-daangn-alert-state-*.json 2>/dev/null | head -1 || true)
-  if [ -n "${STATE:-}" ] && python3 -c "import json,sys;d=json.load(open('$STATE'));sys.exit(0 if d['keywords'] else 1)" 2>/dev/null; then
-    echo "state: $STATE ($(stat -c%s "$STATE") bytes, $(python3 -c "import json;print(len(json.load(open('$STATE'))['keywords']))") keywords)"
-  else
-    echo "no live state (first deploy?)"
-    STATE=
+  # back to an uploaded one on disk.
+  #
+  # The app uploads a snapshot 1-2 s BEFORE the boot import, so the newest artifact after any
+  # restart is an EMPTY 248-byte snapshot (`keywords: []`, seen 2026-11-29T14:59:13Z). Take the
+  # newest USABLE snapshot (non-empty keywords, above a byte floor), never just the newest, and
+  # stop the deploy when none is usable instead of booting the new container with 0 keywords.
+  echo "live export failed or was empty; falling back to the newest usable uploaded snapshot"
+  if ! STATE=$(python3 "$PROJECT_DIR/scripts/select_snapshot.py" \
+                 --customer-id 4985734 "$HOME"/neoworks/apps/gateway/artifacts/private/*/); then
+    echo "FATAL: the live state export failed and no usable uploaded snapshot exists" >&2
+    echo "       (empty or invalid snapshots are skipped). Refusing to deploy with 0 keywords." >&2
+    exit 1
   fi
+  echo "state: $STATE ($(stat -c%s "$STATE") bytes, $(python3 -c "import json;print(len(json.load(open('$STATE'))['keywords']))") keywords)"
 fi
 
 say "2/6 push main (Coolify builds origin/main)"

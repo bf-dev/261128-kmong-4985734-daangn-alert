@@ -121,6 +121,11 @@ So a redeploy starts with an empty database. Handled like this:
 - `app/state.py` also writes `/app/data/state.json` on every keyword change and uploads a snapshot
   to the Artifacts API (`daangn-alert-state`) every 30 min: last-resort rebuild source if a
   redeploy skipped safe-deploy (`cli state-import <file>` takes the same JSON).
+- **The newest `daangn-alert-state` artifact after any boot is an EMPTY snapshot** (248 bytes,
+  `keywords: []`, uploaded 1-2 s BEFORE the boot import; seen 2026-11-29T14:59:13Z). The
+  safe-deploy fallback now runs `scripts/select_snapshot.py`: newest USABLE snapshot only
+  (non-empty `keywords`, >= 300 bytes, matching `customer_id`), and the deploy stops with a FATAL
+  message when none exists instead of booting with 0 keywords. Tests: `tests/test_snapshot_select.py`.
 
 If the operator ever adds a real mount (`/home/ubuntu/Documents/kmong-4985734-daangn-alert/data` ->
 `/app/data`), drop the export/import steps but keep the script's push+deploy+verify.
