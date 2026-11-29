@@ -74,7 +74,7 @@ FEED_REGIONS_PER_CYCLE = _int("FEED_REGIONS_PER_CYCLE", 70)
 # a 2 req/s budget is a 45-minute round robin (too slow for the 30-minute alert window), so the
 # queue spends its requests where listings actually appear and the cold ceiling bounds the rest.
 FEED_REVISIT_MIN_SEC = _int("FEED_REVISIT_MIN_SEC", 180)
-FEED_REVISIT_MAX_SEC = _int("FEED_REVISIT_MAX_SEC", 7200)
+FEED_REVISIT_MAX_SEC = _int("FEED_REVISIT_MAX_SEC", 2700)
 FEED_URL = os.environ.get("FEED_URL", "https://www.daangn.com/kr/buy-sell/")
 FEED_REGION_FILE = os.environ.get(
     "FEED_REGION_FILE", str(PROJECT_DIR / "app" / "data" / "regions.json"))
