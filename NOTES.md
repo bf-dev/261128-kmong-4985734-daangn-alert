@@ -481,3 +481,43 @@ Two bugs fixed in `app/poller.py` (commit e7d77a0):
 Note: a listing that is only found while the chat is unreachable can still be dropped by the
 pre-existing repost rule (`REPOST_MIN_AGE_MIN`=10) if it resurfaces more than 10 min after it was
 created, independent of Telegram. Bottega-style posts under that age stay pending and send.
+
+## 1.7.0 (2026-11-29) seen-set audit + flush + Telegram 429
+
+The exported state showed seen rows for articles whose alert never went out (chat not found
+since 08:15Z). Read-only SQL on the live DB settled it: **failed sends never mark seen**. The
+culprit was the repost branch:
+
+- `seen` total 2760 (DB restored by the 08:19:09Z state import, 2332 rows carry that import
+  stamp). 997 had a `status='sent'` alert row; **1763 had none** (1708 no alert row at all,
+  55 had only `status='error'` rows).
+- 0 seen rows existed before their article's first failed send; all 57 error+seen rows were
+  seen *after* the error, i.e. by the repost branch in a later cycle.
+- Root cause: Daangn stamps `boostedAt == createdAt` on **every** new post. Measured from
+  `sightings`: 683/683 first seen within 30 min had `boostedAt - createdAt <= 0`, and 7483 of
+  36237 rows overall. `is_repost()` only checked `boosted_at` truthiness, so every ordinary
+  listing first seen more than `REPOST_MIN_AGE_MIN` (10) minutes after posting was marked seen
+  and dropped unsent. 62/62 articles created 08:56-09:09Z were silently dropped this way.
+- Fix: `is_repost()` now requires `boostedAt - createdAt > REPOST_BUMP_MIN_SEC` (default 300s).
+  A creation-time boost is not a repost.
+
+Also in 1.7.0:
+
+- **Backlog flush.** When more than `MAX_SENDS_PER_CYCLE` (15) fresh unseen listings are
+  pending (chat outage, redeploy, throttle pause), one cycle drains up to
+  `BACKLOG_FLUSH_MAX_SENDS` (150) of them, oldest first, against the 30-minute age window
+  frozen at cycle start, with a `BACKLOG_FLUSH_MAX_SEC` (210s) time guard. Normal cycles keep
+  the 15 budget. This is what makes the first successful send after the customer presses
+  시작 deliver the 10-30 minute backlog instead of trickling 15/cycle until it ages out.
+- **Telegram 429** is `telegram.TelegramRateLimit`: one `retry_after` backoff (capped by
+  `TELEGRAM_RETRY_MAX_SEC`, 30s), never consumes a listing's 5-attempt budget, never flags the
+  bot unhealthy, and a second 429 stops the cycle with every remaining listing still unseen.
+  `/healthz` shows `telegram.rateLimited`.
+- State import preserves `seen_at` instead of re-stamping every restored row at import time.
+- CLI: `send-card --keyword X --chat <id>` (one-off ops proof send, does not touch
+  `TELEGRAM_CHAT_ID`), `repair-seen [--apply]` (un-see never-sent, non-bumped rows still inside
+  the 30-minute window; printed counts, deletes only with `--apply`).
+
+`ssh server-gate exec` DOES accept a stdin script (`ssh server-gate exec <container> python - <
+file`), which is how the read-only SQL audit was run; NOTES' older "no stdin" line applies only
+to the rsync/cat data-copy path.
