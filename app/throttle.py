@@ -65,16 +65,21 @@ class RateLimiter:
                 wait = (1.0 - self._tokens) / max(self._rate, 1e-6)
             time.sleep(min(max(wait, 0.01), 1.0))
 
+    def note_throttle(self) -> None:
+        """Record a 429/403 without changing the rate (a spread handles it per egress)."""
+        with self._lock:
+            self._last_throttle = time.monotonic()
+            self._throttles.append(time.time())
+            self._throttle_events += 1
+
     def on_throttle(self) -> None:
         """Daangn said 429/403: cut the average rate in half, drain the burst allowance."""
+        self.note_throttle()
         with self._lock:
             now = time.monotonic()
             self._refill(now)
             self._rate = max(self.min_rate, self._rate / 2.0)
             self._tokens = min(self._tokens, 0.0)
-            self._last_throttle = now
-            self._throttles.append(time.time())
-            self._throttle_events += 1
 
     def on_success(self) -> None:
         """Recover slowly, and only after a clean stretch (never during a burst)."""

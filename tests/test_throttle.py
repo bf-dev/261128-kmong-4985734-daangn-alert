@@ -188,6 +188,7 @@ class BackoffTests(unittest.TestCase):
 class EgressSpreadTests(unittest.TestCase):
     def setUp(self):
         self.orig = config.PROXIES
+        self._orig_session = daangn.session_for_request
         config.PROXIES = ["socks5h://u:p@10.0.0.1:1080", "socks5h://u:p@10.0.0.2:1080"]
         daangn._quarantine.clear()
 
@@ -212,6 +213,19 @@ class EgressSpreadTests(unittest.TestCase):
         daangn.quarantine("p2")
         self.assertEqual(daangn.healthy_egress_count(), 0)
         self.assertIn(daangn.session_for_request()[1], {"p1", "p2"})
+
+    def test_refused_egress_does_not_cut_the_global_rate(self):
+        throttle.configure(rate=4.2, threshold=2, pause_sec=60)
+        self.addCleanup(throttle.configure)
+        s = FakeSession([Resp(429)])
+        daangn.session_for_request = lambda: (s, "p1")
+        self.addCleanup(setattr, daangn, "session_for_request", self._orig_session)
+        with self.assertRaises(daangn.ThrottledError):
+            daangn.fetch_articles("샤넬")
+        self.assertAlmostEqual(throttle.limiter().rate, 4.2, places=3,
+                               msg="two healthy egresses remain: the global rate must not drop")
+        self.assertIn("p1", daangn.quarantined())
+        self.assertFalse(throttle.breaker().is_open())
 
     def test_expired_quarantine_comes_back(self):
         daangn.quarantine("p1", seconds=-1)

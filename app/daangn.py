@@ -203,7 +203,13 @@ def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, A
             raise LoaderError(f"request failed: {exc.__class__.__name__}") from exc
         if r.status_code in (429, 403):
             _bump(label, "throttled")
-            lim.on_throttle()
+            # With more than one egress, a single refused endpoint must not drag the global
+            # rate down (that starved the healthy egresses on 2026-11-29): quarantine it and
+            # keep the rate. With one egress, the rate cut is the right response.
+            if proxy_count() > 1:
+                lim.note_throttle()
+            else:
+                lim.on_throttle()
             last_status = r.status_code
             if attempt + 1 >= attempts:
                 # This egress is refused: take it out of the rotation. Only when no healthy
