@@ -66,6 +66,53 @@ class CycleSmokeTest(unittest.TestCase):
         self.assertEqual(summary["fetch_errors"], 0)
         self.assertTrue(sent, "the matching listing was not sent")
 
+    def _run_with_failing_send(self, exc, article_id):
+        from app import telegram
+        fresh = {
+            "id": article_id, "url": "https://www.daangn.com" + article_id,
+            "title": "구찌 마몬트", "content": "정품", "price": 700000, "region": "역삼동",
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "created_dt": datetime.now(timezone.utc) - timedelta(seconds=30),
+            "thumbnail": "", "boosted_at": None,
+        }
+
+        def fake_fetch(query, timeout=None):
+            return [dict(fresh)] if "구찌" in query else []
+
+        self.daangn.fetch_articles = fake_fetch
+        kid = self.db.add_keyword("구찌", "", "", None, None)
+        self.db.execute("UPDATE keywords SET send_count=3 WHERE id=?", (kid,))
+
+        def failing_send(article, keyword, **k):
+            raise exc
+
+        self.poller.telegram.send_alert = failing_send
+        self.poller._attempts.clear()
+        self.poller._send_fail_streak = 0
+        summary = self.poller.run_cycle()
+        return summary
+
+    def test_chat_unreachable_keeps_article_pending_and_retryable(self):
+        from app import telegram
+        aid = "/kr/buy-sell/gucci-unreachable-1/"
+        self._run_with_failing_send(
+            telegram.TelegramError("403: Forbidden: bot can't initiate conversation with a user"), aid)
+        # Not marked seen: it must be eligible again on the next cycle.
+        self.assertFalse(self.db.is_seen(aid), "a 403 chat error must not mark the post as sent")
+        # No permanent attempt cap consumed, so it keeps retrying until the chat works.
+        self.assertEqual(self.poller._attempts.get(aid, 0), 0,
+                         "a chat-unreachable error must not burn the per-article attempt budget")
+        row = self.db.rows("SELECT status FROM alerts WHERE article_id=? ORDER BY id DESC LIMIT 1", (aid,))
+        self.assertEqual(row[0]["status"], "error")
+
+    def test_generic_send_error_still_counts_toward_cap(self):
+        from app import telegram
+        aid = "/kr/buy-sell/gucci-generic-1/"
+        self._run_with_failing_send(telegram.TelegramError("400: Bad Request: can't parse entities"), aid)
+        self.assertFalse(self.db.is_seen(aid))
+        self.assertEqual(self.poller._attempts.get(aid, 0), 1,
+                         "an article-specific error must count toward the retry cap")
+
 
 if __name__ == "__main__":
     unittest.main()

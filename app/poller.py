@@ -31,6 +31,28 @@ _attempts: dict[str, int] = {}
 _device_lock = threading.Lock()
 _sighted: set[str] | None = None          # article ids already in the sightings table
 
+# A Telegram error that is about the destination chat, not about this listing: the bot cannot
+# message the customer yet (they have not pressed 시작), the chat id is wrong, or the bot was
+# blocked. Such a post is perfectly sendable, so it must NOT burn the per-article attempt budget
+# and must keep retrying each cycle. Otherwise a customer who presses 시작 a few minutes after
+# we switch the chat id would lose every post found in the meantime (5 attempts, ~2.5 min, then
+# the article is skipped for the life of the process).
+_CHAT_UNREACHABLE_MARKERS = (
+    "bot can't initiate conversation",
+    "chat not found",
+    "bot was blocked by the user",
+    "user is deactivated",
+    "peer_id_invalid",
+    "chat_write_forbidden",
+    "have no rights to send",
+    "not enough rights to send",
+)
+
+
+def _chat_unreachable(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _CHAT_UNREACHABLE_MARKERS)
+
 
 class State:
     def __init__(self) -> None:
@@ -138,6 +160,7 @@ def chat_id() -> str:
 # --- one cycle -----------------------------------------------------------
 
 def run_cycle() -> dict[str, Any]:
+    global _send_fail_streak
     started = time.time()
     STATE.cycles += 1
     STATE.alerts_cycle = 0
@@ -313,8 +336,9 @@ def run_cycle() -> dict[str, Any]:
             STATE.telegram_ok = False
             STATE.telegram_error = str(exc)[:300]
             db.bump_stat(_today(), "errors")
-            with _device_lock:
-                _attempts[aid] = _attempts.get(aid, 0) + 1
+            if not _chat_unreachable(exc):
+                with _device_lock:
+                    _attempts[aid] = _attempts.get(aid, 0) + 1
             db.record_alert(via=via.get(kw["id"], {}).get(aid), article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
                             title=article["title"], price=article.get("price"), region=article.get("region"),
                             article_created_at=article.get("created_at"), detected_at=db.iso(),
