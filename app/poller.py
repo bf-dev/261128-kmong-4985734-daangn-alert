@@ -372,7 +372,12 @@ def run_cycle() -> dict[str, Any]:
             swept_at = int(time.time())
             for region in feed_regions:
                 rid = region.get("id")
-                feed_stats[str(rid)] = {"t": swept_at, "y": region_hits.get(rid, 0)}
+                prev = feed_stats.get(str(rid)) or {}
+                # Decay by one per revisit: a 동 that produced brand listings stays warm for a
+                # while even when this particular sweep caught nothing fresh (the listing it
+                # produced may already be older than the 30-minute alert window).
+                y = max(int(region_hits.get(rid, 0)), int(prev.get("y") or 0) - 1, 0)
+                feed_stats[str(rid)] = {"t": swept_at, "y": y}
             db.kv_set("feed_stats", json.dumps(feed_stats, separators=(",", ":")))
             STATE.feed_cursor = len(feed_stats)
         except Exception:
