@@ -521,3 +521,20 @@ Also in 1.7.0:
 `ssh server-gate exec` DOES accept a stdin script (`ssh server-gate exec <container> python - <
 file`), which is how the read-only SQL audit was run; NOTES' older "no stdin" line applies only
 to the rsync/cat data-copy path.
+
+### 1.7.0 deployment verification (2026-11-29 ~09:54Z)
+
+- safe-deploy: pushed `86378bc`, Coolify deployed, `/healthz` 200 `version 1.7.0`, state import
+  `{"alerts":980,"keywords":18,"seen":2819}` (18 keywords kept).
+- `repair-seen --apply`: scanned 1908 seen rows without a sent alert row, deleted 96 that were
+  still inside the 30-minute window and were not genuine bumps; 1812 were already too old to
+  send. A second dry run reports `unseen_and_fresh: 0`.
+- Seen set after boot: `seen_total 2723`, `seen_max 09:44:04Z`, **`seen_after_boot 0`** over five
+  cycles, while 28k sightings were recorded and 5 send attempts failed with `chat not found`
+  (4 distinct articles, retried, still unseen). Before the fix the set grew ~6 rows/min with
+  zero sends.
+- Flush + 429 proven on the deployed image with a throwaway DATA_DIR (`sim_flush.py`): 20
+  pending fresh listings -> `flush: 20`, 20 sent in one cycle, 0 error rows; a one-off 429 on
+  the 3rd send was retried (`rateLimited 1`, attempts {}); a 32-minute-old listing was neither
+  sent nor marked seen.
+- Login: GET /login 200, POST admin 302 -> /, settings 200 (41 KB, 로그아웃, version 1.7.0).
