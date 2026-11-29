@@ -293,3 +293,62 @@ managed bot that someone already created). There is no MTProto user session on t
 (no telethon/pyrogram, no `~/.config/matrix-cli`, no `*.session`), so a bot on our pokfulaam account
 needs one human action in BotFather. Alerts still go to chat 1122174433 (`TELEGRAM_CHAT_ID`), so the
 customer receives nothing yet: this is the delivery blocker, not the poller.
+
+## 2026-11-29 06:28-06:45Z: wide-config attempt (all 9 windows, conc 24, 10s) -> Daangn 429, rolled back
+
+Task 0a2330f3 tried the "one lever left": poll all 9 windows per keyword per cycle.
+
+### Rate-limit probe BEFORE changing config (in-container, same fetcher + egress)
+
+3 full passes x 162 query strings (18 kw x [base + all 8 variants]) at concurrency 24, from the app
+container (`ssh server-gate exec <app> python -`): **486/486 HTTP 200, 0 x 403, 0 x 429, 0 x 5xx**,
+no schema change (`buySellArticles` present every call), **no id collapse** (median ~271 ids/query,
+stable across passes: 271 / 272 / 271), sustained 7.6-14.5 req/s. Per-pass wall: 21.2s / 15.2s / 11.2s;
+union distinct ids per pass 27959 / 28592 / 27959. Raw: `/tmp/kmong-work/4985734-daangn-alert/probe-result.txt`.
+The env vars are read from env as required: `config.VARIANT_SLOTS`/`BASE_EVERY`/`FETCH_WORKERS`/
+`POLL_INTERVAL`; with `VARIANT_SLOTS=8` (pool is 8) `slots=min(8,8)=8`, so all 8 variants plus the
+`BASE_EVERY=1` base = 9 windows per keyword per cycle = 162 queries.
+
+### Wide config got rate-limited under sustained load (the probe was too short)
+
+Deployed via `scripts/safe-deploy.sh` at 06:29-06:31Z (live env confirmed 8 / 1 / 24 / 10). It ran
+healthy for ~3 minutes (cycles 13-17, 06:32-06:35Z), then **every request returned HTTP 429** (from
+cycle 18, 06:35:29Z). An in-container single probe then returned `429 len=0` instantly for all queries.
+So a 48-second clean probe does NOT predict sustained behaviour: Daangn rate-limits this egress after
+~4 minutes of ~6 req/s.
+
+### Why it stayed blocked (no 429 backoff) and how it cleared
+
+The poller has no 429 backoff: each ~11s cycle re-fired all 162 queries, so the token bucket never
+refilled and it spiralled. Pausing polling (`global_on=0`) cleared the 429 in **~3-4 minutes** (a
+single request then returned 200 with a full payload). Short cooldown, not a permanent ban, but any
+config that ever trips it will spiral until it stops hammering. `daangn.fetch_articles` raises
+LoaderError on 429 and the poller simply retries next cycle. **A backoff-on-429 (or on repeated
+all-failed cycles) is a prerequisite for any future rate increase and is NOT implemented.**
+
+### Rolled back to the proven 1.4.0 config
+
+Restored `env.coolify` exactly from `env.coolify.bak-20261129T062543Z` and redeployed via
+`safe-deploy.sh`: **VARIANT_SLOTS=4, BASE_EVERY=2, FETCH_WORKERS=12, POLL_INTERVAL_SEC=30**,
+STALL_CYCLE_SEC=240, HEALTH_MAX_AGE_SEC=300, APP_VERSION=1.4.0. Post-restore: 429 cleared (5/5 test
+queries 200), healthz ok / livez ok, 18 keywords, `seen` 1762, 0 duplicate article ids, `lastError`
+null through cycles 2-4. The ~34-alert catch-up after the ~6 min outage: every article createdAt
+within 10 min of boot, 0 older than 30 min, 0 duplicates -> genuinely new posts, not an old backlog.
+
+### Measured lag
+
+- Wide config, the ~3 min it ran healthy (06:32-06:35Z): all catch-up of posts created in the deploy
+  gap (n=26, created before polling started), so it does NOT measure fresh-post latency;
+  created->first_seen median 301s there is Daangn index time for pre-existing posts.
+- Restored 1.4.0 config, first ~4 min after resume: n=32, **median 231.2s, p90 478.1s, p95 497.1s,
+  max 587.8s**, within 120s 21.9%, within 180s 34.4%, within 300s 71.9%; created->first_seen median
+  208.3s, first_seen->send median 21.0s. Inflated by the outage catch-up; steady state reproduces the
+  prior 1.4.0 (median ~208.9s, 43.3% within 180s).
+
+### Conclusion: 3-minute median is not reachable at a sustainable rate
+
+Widening the windows is the right discovery lever, but this single egress is throttled above a
+sustained rate somewhere between ~1.4 req/s (the 1.4.0 config, clean for hours) and ~6 req/s (429
+within ~4 min). Meeting 3 min needs either that rate (blocked) or an architectural change: add a
+429-backoff guard first, then test a middle cadence (all 9 windows at a slower interval that keeps
+the average near ~1.5-2 req/s). Future work; not shippable blind.
