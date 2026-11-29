@@ -74,7 +74,7 @@ FEED_REGION_FILE = os.environ.get(
     "FEED_REGION_FILE", str(PROJECT_DIR / "app" / "data" / "regions.json"))
 # Sightings carried in the state snapshot. The table holds every listing the bot ever saw
 # (~40k rows after a day of nationwide feed polling), so the snapshot keeps the newest slice.
-SIGHTING_EXPORT_LIMIT = _int("SIGHTING_EXPORT_LIMIT", 60000)
+SIGHTING_EXPORT_LIMIT = _int("SIGHTING_EXPORT_LIMIT", 20000)
 
 # Throttle control (app/throttle.py). Daangn rate-limits a single egress above a sustained
 # rate between ~1.4 req/s (clean for hours) and ~6 req/s (429 on every request within 4 min).

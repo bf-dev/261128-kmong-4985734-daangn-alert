@@ -715,6 +715,9 @@ def run_forever() -> None:
         if now - last_prune > 3600:
             try:
                 db.prune_seen()
+                # Sightings also grow with the region sweep (one row per brand-matching listing,
+                # capped at 7 days like the seen set).
+                db.prune_sightings()
             except Exception:
                 pass
             last_prune = now
