@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.9.0")
+APP_VERSION = os.environ.get("APP_VERSION", "1.9.1")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -69,6 +69,12 @@ FETCH_TIMEOUT = _int("FETCH_TIMEOUT_SEC", 15)
 # on the keyword search alone, so a unit test never reaches the network).
 FEED_ENABLED = os.environ.get("FEED_ENABLED", "0") not in ("0", "false", "no")
 FEED_REGIONS_PER_CYCLE = _int("FEED_REGIONS_PER_CYCLE", 70)
+# Yield-adaptive revisit: a region whose last feed carried >=1 brand hit comes back in ~20 min,
+# >=3 in ~6 min, >=8 at the floor; a region that never does waits the ceiling. 5,119 regions with
+# a 2 req/s budget is a 45-minute round robin (too slow for the 30-minute alert window), so the
+# queue spends its requests where listings actually appear and the cold ceiling bounds the rest.
+FEED_REVISIT_MIN_SEC = _int("FEED_REVISIT_MIN_SEC", 180)
+FEED_REVISIT_MAX_SEC = _int("FEED_REVISIT_MAX_SEC", 7200)
 FEED_URL = os.environ.get("FEED_URL", "https://www.daangn.com/kr/buy-sell/")
 FEED_REGION_FILE = os.environ.get(
     "FEED_REGION_FILE", str(PROJECT_DIR / "app" / "data" / "regions.json"))

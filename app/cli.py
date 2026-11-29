@@ -645,7 +645,7 @@ def cmd_feed_status(_a):
         "region_file": config.FEED_REGION_FILE,
         "region_total": len(regions),
         "sample": regions[:3],
-        "cursor": db.kv_get("feed_cursor", "0"),
+        "regions_swept_once": len(json.loads(db.kv_get("feed_stats", "") or "{}")),
         "since_boot": {"regions": st.feed_regions, "errors": st.feed_errors,
                        "items": st.feed_items, "fresh": st.feed_fresh, "matched": st.feed_matched},
     }, ensure_ascii=False, indent=2))

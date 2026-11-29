@@ -70,17 +70,38 @@ class FeedParseTest(unittest.TestCase):
         raw = base64.b64decode(self.feed.region_cookie(144, "송천동")).decode()
         self.assertEqual(json.loads(raw), {"regionId": "144", "regionName": "송천동", "countryCode": "kr"})
 
-    def test_pick_regions_rotates_and_wraps(self):
+    def test_pick_due_sweeps_never_seen_first(self):
         self.feed._regions = [{"id": i, "name": f"동{i}", "gu": "구"} for i in range(5)]
         try:
-            got, nxt = self.feed.pick_regions(3, 3)
-            self.assertEqual([r["id"] for r in got], [3, 4, 0])
-            self.assertEqual(nxt, 1)
-            got, nxt = self.feed.pick_regions(0, 10)
-            self.assertEqual(len(got), 5)
-            self.assertEqual(nxt, 0)
+            due = self.feed.pick_due({}, 3, now_ts=1000)
+            self.assertEqual([r["id"] for r in due], [0, 1, 2])
+            due = self.feed.pick_due({"0": {"t": 900, "y": 0}}, 10, now_ts=1000)
+            self.assertEqual([r["id"] for r in due], [1, 2, 3, 4])
         finally:
             self.feed._regions = None
+
+    def test_pick_due_revisits_hot_regions_first(self):
+        self.feed._regions = [{"id": i, "name": f"동{i}", "gu": "구"} for i in range(3)]
+        try:
+            now = 10000
+            stats = {"0": {"t": now - 600, "y": 0}, "1": {"t": now - 600, "y": 5},
+                     "2": {"t": now - 200, "y": 20}}
+            # cold (7200s) is not due after 600s; y=5 (360s) and y=20 (180s) are, by due order
+            due = self.feed.pick_due(stats, 5, now_ts=now)
+            self.assertEqual([r["id"] for r in due], [1, 2])
+            # nothing due at all: the soonest-due region is still swept, the queue never idles
+            all_stamped = {str(i): {"t": now, "y": 0} for i in range(3)}
+            all_stamped["2"] = {"t": now - 60, "y": 0}
+            due = self.feed.pick_due(all_stamped, 1, now_ts=now)
+            self.assertEqual([r["id"] for r in due], [2])
+        finally:
+            self.feed._regions = None
+
+    def test_revisit_sec_is_monotonic(self):
+        self.assertGreater(self.feed.revisit_sec(0), self.feed.revisit_sec(1))
+        self.assertGreater(self.feed.revisit_sec(1), self.feed.revisit_sec(3))
+        self.assertGreaterEqual(self.feed.revisit_sec(3), self.feed.revisit_sec(8))
+        self.assertEqual(self.feed.revisit_sec(8), 180)
 
 
 class FeedCycleTest(unittest.TestCase):

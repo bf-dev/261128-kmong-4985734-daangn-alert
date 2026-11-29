@@ -11,6 +11,7 @@ Telegram, and the watchdog judges the cycle. Alerting rules:
   * an id is recorded as seen only after a successful send, so a failed send is
     retried on the next cycle instead of being lost.
 """
+import json
 import os
 import random
 import threading
@@ -260,18 +261,22 @@ def run_cycle() -> dict[str, Any]:
             jobs.append(("s", kw, kw["keyword"]))
         for suffix in suffixes:
             jobs.append(("s", kw, f'{kw["keyword"]} {suffix}'))
-    # The region sweep: a rotating slice of one representative 동 per 시군구. Its listings are
-    # matched against EVERY keyword below, so the sweep cost does not grow with the number of
-    # keywords (the keyword search does), which is what makes nationwide coverage fit ~2 req/s.
+    # The region sweep: a yield-adaptive slice of the national 동 list (app/feed.pick_due). Its
+    # listings are matched against EVERY keyword below, so the sweep cost does not grow with the
+    # number of keywords (the keyword search does), which is what makes nationwide coverage fit
+    # ~2 req/s. Each region's brand-hit count sets how soon it is swept again.
     feed_regions: list[dict[str, Any]] = []
+    feed_stats: dict[str, Any] = {}
     if config.FEED_ENABLED and config.FEED_REGIONS_PER_CYCLE > 0:
         try:
-            cursor = int(db.kv_get("feed_cursor", "0") or 0)
-        except ValueError:
-            cursor = 0
-        feed_regions, next_cursor = feed.pick_regions(cursor, config.FEED_REGIONS_PER_CYCLE)
+            feed_stats = json.loads(db.kv_get("feed_stats", "") or "{}")
+            if not isinstance(feed_stats, dict):
+                feed_stats = {}
+        except (ValueError, TypeError):
+            feed_stats = {}
+        feed_regions = feed.pick_due(feed_stats, config.FEED_REGIONS_PER_CYCLE, time.time())
         if feed_regions:
-            STATE.feed_cursor = next_cursor
+            STATE.feed_cursor = len(feed_stats)
             STATE.feed_regions_total = len(feed.load_regions())
             jobs.extend(("f", region, None) for region in feed_regions)
     futures = [pool().submit(daangn.fetch_articles, query) if kind == "s"
@@ -280,7 +285,8 @@ def run_cycle() -> dict[str, Any]:
     merged: dict[int, list[dict[str, Any]]] = {kw["id"]: [] for kw in keywords}
     via: dict[int, dict[str, str]] = {kw["id"]: {} for kw in keywords}
     errors: dict[int, Exception] = {}
-    feed_rows: list[dict[str, Any]] = []
+    feed_rows: list[tuple[Any, dict[str, Any]]] = []   # (region id, listing)
+    region_hits: dict[Any, int] = {}
     feed_seen_ids: set[str] = set()
     for (kind, obj, query), fut in zip(jobs, futures):
         touch_progress()      # each returned result is progress; a slow fetch phase is not a stall
@@ -301,7 +307,7 @@ def run_cycle() -> dict[str, Any]:
                     aid = article.get("id")
                     if aid and aid not in feed_seen_ids:
                         feed_seen_ids.add(aid)
-                        feed_rows.append(article)
+                        feed_rows.append((region.get("id"), article))
         except daangn.ThrottledError as exc:
             # Rate limited, not a site change. Counted separately so a throttle burst never
             # becomes `all N search requests failed`.
@@ -338,14 +344,16 @@ def run_cycle() -> dict[str, Any]:
     #     snapshot, while only the brand matches can produce an alert or a lag measurement.
     if feed_rows:
         now_feed = datetime.now(timezone.utc)
-        fresh_rows = [a for a in feed_rows if daangn.fresh(a, config.ALERT_MAX_AGE_MIN, now_feed)]
+        fresh_pairs = [(rid, a) for rid, a in feed_rows
+                       if daangn.fresh(a, config.ALERT_MAX_AGE_MIN, now_feed)]
         summary["feed_items"] = len(feed_rows)
-        summary["feed_fresh"] = len(fresh_rows)
-        STATE.feed_fresh += len(fresh_rows)
+        summary["feed_fresh"] = len(fresh_pairs)
+        STATE.feed_fresh += len(fresh_pairs)
         kept: list[dict[str, Any]] = []
-        for article in fresh_rows:
+        for rid, article in fresh_pairs:
             if any(daangn.match_kind(kw["keyword"], article) for kw in keywords):
                 kept.append(article)
+                region_hits[rid] = region_hits.get(rid, 0) + 1
         STATE.feed_matched += len(kept)
         summary["feed_matched"] = len(kept)
         for kw in keywords:
@@ -358,8 +366,15 @@ def run_cycle() -> dict[str, Any]:
         rows = merged[kw["id"]]
         results.append((kw, rows if rows else errors.get(kw["id"], [])))
     if feed_regions:
+        # Every swept region is stamped (a failed fetch too, so a dead region cannot hog the
+        # queue); its brand-hit count is what sets its next revisit interval.
         try:
-            db.kv_set("feed_cursor", str(STATE.feed_cursor))
+            swept_at = int(time.time())
+            for region in feed_regions:
+                rid = region.get("id")
+                feed_stats[str(rid)] = {"t": swept_at, "y": region_hits.get(rid, 0)}
+            db.kv_set("feed_stats", json.dumps(feed_stats, separators=(",", ":")))
+            STATE.feed_cursor = len(feed_stats)
         except Exception:
             pass
 

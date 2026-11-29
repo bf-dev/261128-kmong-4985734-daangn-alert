@@ -413,8 +413,8 @@ def healthz():
             "coldBacklogSkipped": st.cold_backlog,
             "coldDeferred": st.cold_deferred,
             # Region feed sweep (app/feed.py): the recency discovery path. `feedRegions` counts
-            # region requests served since boot, `feedCursor` is the live position in the region
-            # list, `feedFresh`/`feedMatched` count listings that were inside the 30-minute window
+            # region requests served since boot, `feedCursor` is how many of the 5,119 regions
+            # have been swept at least once (the yield-adaptive queue keeps its own due times), `feedFresh`/`feedMatched` count listings that were inside the 30-minute window
             # and that named one of the customer's keywords.
             "feedEnabled": config.FEED_ENABLED,
             "feedRegionsPerCycle": config.FEED_REGIONS_PER_CYCLE,

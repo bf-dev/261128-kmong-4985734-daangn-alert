@@ -11,14 +11,27 @@ does not change the set. So a brand-new listing that Daangn ranks low is invisib
 
 The region feed (`/kr/buy-sell/`, region chosen by the `search_region` cookie, which is a
 plain base64 JSON of `{"regionId","regionName","countryCode"}`) is ordered by bump/creation
-time: its first items are seconds old, and one request returns ~270 listings for the whole
-시군구. Sweeping one representative 동 per 시군구 therefore gives a nationwide, near-live
-listing stream, which the 1.8.0 keyword matcher then filters per customer keyword.
+time: its first items are seconds old, and one request returns the newest ~270 listings of ONE
+동 (neighborhood). Sweeping the 동 that carry the customer's brands therefore gives a near-live
+listing stream, which the 1.8.0 keyword matcher then filters per keyword.
 
-Measured on the region feed (2026-11-29 ~14:0xZ):
-  * any 동 in a 구 returns the same 구-wide set (강북구: 삼양동 and 송천동 identical items),
-  * items created seconds ago are present (10 items < 10 min old in 강북구/서초구),
-  * 7 of 10 fresh (<15 min) listings found by brand search appeared in their own 구 feed.
+Measured on the region feed (2026-11-29 ~14:0x-14:3xZ):
+  * the feed is per 동, not per 구: sibling 동 of one 구 share ~0 of their ~270 items
+    (마포구 상암동/서교동 0, 강남구 역삼동/청담동 1, 수성구 범어동/신매동 6), while two
+    administrative splits of one neighborhood share 95% (역삼동/역삼1동 220/266). A 구 id or a
+    시 id passed as regionId is not expanded: it resolves to one 동's feed (강남구 381 == 역삼동).
+  * every listing created during a 7-minute gap in 8 sampled 동 appeared in the next snapshot
+    (23/23), and the newest item of a feed is typically 30-600 s old.
+  * the page is not paged and carries no useful sort parameter; 270 items is the whole window,
+    which in a busy 동 spans ~1.5-2 h, i.e. far more than one sweep interval.
+
+There are 5,119 depth-3 region rows nationally (3,857 동 + 1,262 읍/면). At the measured ~2 req/s
+ceiling one request per 동 is a 45-minute full sweep, and a listing first seen later than
+ALERT_MAX_AGE_MIN (30 min) can never be alerted. So the sweep is a yield-adaptive queue instead
+of a fixed rotation: every region is swept once (first pass), then a region whose feed carries
+brand hits is revisited every few minutes while a region that never does is revisited every two
+hours. That maximises the share of listings that reach an alert inside the 30-minute window at
+a fixed request budget; the honest worst case for a cold 동 is FEED_REVISIT_MAX_SEC.
 """
 import base64
 import json
@@ -112,13 +125,36 @@ def fetch_region(region: dict[str, Any], timeout: int | None = None) -> list[dic
     return parse_feed_html(text)
 
 
-def pick_regions(cursor: int, count: int) -> tuple[list[dict[str, Any]], int]:
-    """A rotating slice of the region list starting at `cursor`; returns (slice, next_cursor)."""
+def revisit_sec(hits: int) -> int:
+    """How long until a region whose last feed carried `hits` brand listings is swept again."""
+    if hits >= 8:
+        return config.FEED_REVISIT_MIN_SEC
+    if hits >= 3:
+        return max(config.FEED_REVISIT_MIN_SEC * 2, 360)
+    if hits >= 1:
+        return 1200
+    return config.FEED_REVISIT_MAX_SEC
+
+
+def pick_due(stats: dict[str, dict], count: int, now_ts: float) -> list[dict[str, Any]]:
+    """The `count` regions to sweep now, most-due first.
+
+    `stats` is {region_id: {"t": last_swept_epoch, "y": brand hits in that feed}}. A region that
+    was never swept is due immediately, so the first pass covers the whole country in list order;
+    after that each region is due `revisit_sec(y)` after its last sweep, and the queue is sorted
+    by due time. When nothing is due yet the soonest-due regions are swept anyway, so the sweep
+    never idles.
+    """
     regions = load_regions()
     if not regions or count <= 0:
-        return [], cursor
-    n = len(regions)
-    cursor %= n
-    take = min(count, n)
-    out = [regions[(cursor + i) % n] for i in range(take)]
-    return out, (cursor + take) % n
+        return []
+    order: list[tuple[float, dict[str, Any]]] = []
+    for r in regions:
+        st = stats.get(str(r["id"]))
+        if not st:
+            order.append((0.0, r))
+        else:
+            order.append((float(st.get("t") or 0) + revisit_sec(int(st.get("y") or 0)), r))
+    order.sort(key=lambda x: x[0])
+    due = [r for due_at, r in order if due_at <= now_ts]
+    return (due or [r for _, r in order])[:count]
