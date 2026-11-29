@@ -109,12 +109,16 @@ def run_cycle() -> dict[str, Any]:
     # One keyword -> several queries: the keyword itself plus QUERY_SUFFIXES variants. Each is a
     # separate ranked window on Daangn's side, so the union sees far more of the index; a fresh
     # listing only has to rank inside one of them.
-    suffixes = list(config.QUERY_SUFFIXES)
-    if config.QUERY_ROTATION:
-        suffixes.append(config.QUERY_ROTATION[STATE.cycles % len(config.QUERY_ROTATION)])
+    pool = list(config.QUERY_VARIANTS) or list(config.QUERY_SUFFIXES)
+    suffixes: list[str] = []
+    if pool:
+        slots = max(1, min(config.VARIANT_SLOTS, len(pool)))
+        start = (STATE.cycles * slots) % len(pool)
+        suffixes = [pool[(start + i) % len(pool)] for i in range(slots)]
     jobs: list[tuple[Any, str]] = []
     for kw in keywords:
-        jobs.append((kw, kw["keyword"]))
+        if STATE.cycles % config.BASE_EVERY == 0:
+            jobs.append((kw, kw["keyword"]))
         for suffix in suffixes:
             jobs.append((kw, f'{kw["keyword"]} {suffix}'))
     futures = [pool().submit(daangn.fetch_articles, query) for _kw, query in jobs]
