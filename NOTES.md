@@ -14,7 +14,7 @@ Delivers: nationwide 당근마켓 new-listing alerts for 20+ keywords to the cus
 | Host | ubuntu@server (arm64, 100.80.6.63), Coolify app **kmong-4985734-daangn-alert** |
 | Container | `kmong-4985734-daangn-alert`, host port `100.80.6.63:8839` -> container 8080 |
 | Repo | https://github.com/bf-dev/261128-kmong-4985734-daangn-alert (**public**, see Gotchas) |
-| Admin | user `admin`; the password hash is in the Coolify env (`ADMIN_PASSWORD_HASH`). The password itself is only ever given in the engineer RESULT block, never in this repo. To reset: `python -c "from werkzeug.security import generate_password_hash as g; print(g('NEW'))"` and `nw-deploy env` it. |
+| Admin | user `admin` (exact case); the app checks kv `admin_password_hash` first, then env `ADMIN_PASSWORD_HASH`. Reset (1.7.1+): hash on main, then `ssh server-gate exec <app> python -m app.cli set-password --hash '<hash>'` (kv + state snapshot), and set the same hash in the Coolify env (`nw-deploy env --runtime-only`) so an import failure cannot lock the customer out. Never put the password in this repo. Lockout: `python -m app.cli lock-status` / `unlock-login`. |
 | Caddy | `/etc/caddy/neoworks.d/daangn-alert-4985734.caddy` (`X-Daangn-Proxy` header, origin `https://daangn-alert-4985734.46-250-255-29.nip.io`) |
 | Worker | `daangn-4985734` (ops/worker in this repo), secret `ORIGIN_SECRET`, custom domain `daangn-alert.neoworks.us` |
 | Secret copy | `~/.config/daangn-4985734/origin-secret` on main |
@@ -651,3 +651,18 @@ The customer could not log into the settings page (「아이디나 비번 틀리
   export/import round trip keeps `admin_password_hash`, the lockout threshold and the clear-on-success,
   and that the username is exactly `admin` (case-sensitive).
 - 61 tests. Version 1.7.1.
+
+### 1.7.1 verified (2026-11-29 11:21-11:25Z, safe-deploy)
+
+- Before: `POST /login` admin + the 10:42Z password -> 200 「아이디 또는 비밀번호가 맞지 않습니다.」.
+  In the old container (PID 1 started 09:54:33Z, no restart since) `check_password_hash` was False
+  for that password against BOTH kv and env hashes; kv was the effective source.
+- Deploy: safe-deploy exported the state (kv `admin_password_hash` present in the snapshot), pushed
+  `6784753`, Coolify built 1.7.1, import `{"alerts":989,"keywords":18,"seen":2898}`.
+- After: kv hash == env hash (same pbkdf2 value), `lock-status` shows 0 attempts (the new DB plus
+  an import that does not carry `login_attempts` cleared the customer's earlier failures).
+- Login from outside through the Worker, twice with a logout in between: POST 302 -> /, settings
+  200, `로그아웃` present, **18 kw-cards**, version 1.7.1. A wrong password still returns the
+  credential error and records `login failed ip=... attempts=1/8`; `unlock-login` cleared it.
+- `/healthz`: `ok true, version 1.7.1, keywords 18, lastError null, throttled false`.
+- **The password survived this redeploy**, which is the proof that the export/import path carries it.
