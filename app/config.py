@@ -13,6 +13,13 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _float(name: str, default: float) -> float:
+    try:
+        return float(str(os.environ.get(name, default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
@@ -51,6 +58,21 @@ BASE_EVERY = max(1, _int("BASE_EVERY", 3))    # plain keyword query every N cycl
 QUERY_ROTATION = [x.strip() for x in os.environ.get(
     "QUERY_ROTATION", "백,옷,자켓,코트,신발,목걸이,반지,시계,정품").split(",") if x.strip()]
 FETCH_TIMEOUT = _int("FETCH_TIMEOUT_SEC", 15)
+
+# Throttle control (app/throttle.py). Daangn rate-limits a single egress above a sustained
+# rate between ~1.4 req/s (clean for hours) and ~6 req/s (429 on every request within 4 min).
+RATE_LIMIT_RPS = _float("RATE_LIMIT_RPS", 1.6)        # average request ceiling, all queries
+RATE_LIMIT_MIN_RPS = _float("RATE_LIMIT_MIN_RPS", 0.15)
+RATE_LIMIT_BURST_SEC = _float("RATE_LIMIT_BURST_SEC", 40)  # burst allowance = rate * this
+RATE_RECOVER_SEC = _float("RATE_RECOVER_SEC", 60)     # clean seconds before the rate recovers
+HTTP_MAX_ATTEMPTS = _int("HTTP_MAX_ATTEMPTS", 3)      # 429/403: attempts per request
+BACKOFF_BASE_SEC = _float("BACKOFF_BASE_SEC", 1.5)    # 1.5s, 3s, 6s (+ jitter)
+BACKOFF_MAX_SEC = _float("BACKOFF_MAX_SEC", 15)
+BREAKER_THRESHOLD = _int("BREAKER_THRESHOLD", 8)      # consecutive throttles before the pause
+BREAKER_PAUSE_SEC = _int("BREAKER_PAUSE_SEC", 180)
+# SOCKS5 endpoints to spread searches across (comma-separated URLs, credentials included).
+# Strictly an env value on the deploy host, never in the repo. Empty = one direct egress.
+PROXIES = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.strip()]
 ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings older than this
 SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)
 

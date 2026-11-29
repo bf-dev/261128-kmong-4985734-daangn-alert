@@ -9,16 +9,28 @@ price/status/createdAt/region.name/thumbnail.
 Results are ranked and rotated between polls, not newest-first, so the poller alerts
 only on ids it has never alerted before AND whose createdAt is recent.
 """
+import itertools
 import json
 import re
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
 
-from . import config
+from . import config, throttle
 
-_SESSION: requests.Session | None = None
+# One requests.Session per (thread, egress). Connection reuse matters a lot: a cold SOCKS +
+# TLS handshake costs ~5-6 s, while a warm keep-alive request through the same proxy is
+# ~2.4-4.8 s (measured 2026-11-29).
+_sessions: dict[tuple[int, int], requests.Session] = {}
+_sessions_lock = threading.Lock()
+# Round-robin egress selection, so consecutive requests spread over the configured proxies.
+_rr = itertools.count()
+_stats_lock = threading.Lock()
+PROXY_STATS: dict[str, dict[str, int]] = {}
+_sleep = time.sleep
 
 
 class LoaderError(Exception):
@@ -29,17 +41,66 @@ class SchemaError(LoaderError):
     """The response stopped looking like the search payload (site change)."""
 
 
+class ThrottledError(LoaderError):
+    """Daangn refused the request (429/403) after the bounded retries.
+
+    The circuit breaker pauses polling; this is not a site change and must never be
+    reported as `all requests failed`.
+    """
+
+
+def _new_session(proxy: str | None) -> requests.Session:
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": config.USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8",
+    })
+    if proxy:
+        s.proxies.update({"http": proxy, "https": proxy})
+    return s
+
+
+def _session_for(key: tuple[int, int], proxy: str | None) -> requests.Session:
+    with _sessions_lock:
+        s = _sessions.get(key)
+        if s is None:
+            s = _new_session(proxy)
+            _sessions[key] = s
+        return s
+
+
+def proxy_count() -> int:
+    return len(config.PROXIES)
+
+
+def session_for_request() -> tuple[requests.Session, str]:
+    """Pick the next egress (round-robin) and this thread's session on it.
+
+    Returns (session, label); label is "direct" or "p1".."pN" (never the URL: health and
+    logs must not carry proxy credentials).
+    """
+    proxies = config.PROXIES
+    if not proxies:
+        return _session_for((threading.get_ident(), 0), None), "direct"
+    idx = next(_rr) % len(proxies)
+    return _session_for((threading.get_ident(), idx + 1), proxies[idx]), f"p{idx + 1}"
+
+
+def _bump(label: str, field: str) -> None:
+    with _stats_lock:
+        row = PROXY_STATS.setdefault(label, {"ok": 0, "throttled": 0, "errors": 0})
+        row[field] = row.get(field, 0) + 1
+
+
+def proxy_stats() -> dict[str, dict[str, int]]:
+    with _stats_lock:
+        return {k: dict(v) for k, v in sorted(PROXY_STATS.items())}
+
+
 def session() -> requests.Session:
-    global _SESSION
-    if _SESSION is None:
-        s = requests.Session()
-        s.headers.update({
-            "User-Agent": config.USER_AGENT,
-            "Accept": "*/*",
-            "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8",
-        })
-        _SESSION = s
-    return _SESSION
+    """A direct session on this thread (no proxy); used by ad-hoc CLI probes."""
+    return _session_for((threading.get_ident(), 0), None)
 
 
 def parse_dt(value: str | None) -> datetime | None:
@@ -78,19 +139,60 @@ def parse_price(value: Any) -> int | None:
 
 
 def fetch_articles(keyword: str, timeout: int | None = None) -> list[dict[str, Any]]:
-    """One search request. Raises LoaderError/SchemaError."""
+    """One search request, rate-limited with bounded retries on 429/403.
+
+    Raises LoaderError / SchemaError, or ThrottledError when Daangn keeps refusing or the
+    circuit breaker is open. Every attempt passes through the global token bucket.
+    """
+    br = throttle.breaker()
+    lim = throttle.limiter()
+    attempts = max(1, config.HTTP_MAX_ATTEMPTS)
     url = config.SEARCH_URL
     params = {"q": keyword, "_data": config.SEARCH_DATA_ROUTE}
-    try:
-        r = session().get(url, params=params, timeout=timeout or config.FETCH_TIMEOUT)
-    except requests.RequestException as exc:
-        raise LoaderError(f"request failed: {exc.__class__.__name__}") from exc
-    if r.status_code == 429:
-        raise LoaderError("HTTP 429 rate limited")
-    if r.status_code in (403, 401):
-        raise LoaderError(f"HTTP {r.status_code} blocked")
-    if r.status_code != 200:
-        raise LoaderError(f"HTTP {r.status_code}")
+    last_status: int | None = None
+    r: requests.Response | None = None
+    for attempt in range(attempts):
+        if br.is_open():
+            raise ThrottledError(f"circuit open until {br.until_iso()}")
+        lim.acquire()
+        sess, label = session_for_request()
+        try:
+            r = sess.get(url, params=params, timeout=timeout or config.FETCH_TIMEOUT)
+        except requests.RequestException as exc:
+            _bump(label, "errors")
+            raise LoaderError(f"request failed: {exc.__class__.__name__}") from exc
+        if r.status_code in (429, 403):
+            _bump(label, "throttled")
+            lim.on_throttle()
+            last_status = r.status_code
+            if attempt + 1 >= attempts:
+                br.record_throttle()
+                raise ThrottledError(f"HTTP {r.status_code} after {attempts} attempts")
+            delay = throttle.backoff_delay(
+                attempt, throttle.parse_retry_after(r.headers.get("Retry-After")))
+            _sleep(delay)
+            continue
+        if r.status_code == 401:
+            _bump(label, "errors")
+            raise LoaderError("HTTP 401 blocked")
+        if r.status_code >= 500:
+            _bump(label, "errors")
+            last_status = r.status_code
+            if attempt + 1 >= attempts:
+                raise LoaderError(f"HTTP {r.status_code}")
+            _sleep(throttle.backoff_delay(attempt))
+            continue
+        if r.status_code != 200:
+            _bump(label, "errors")
+            raise LoaderError(f"HTTP {r.status_code}")
+        lim.on_success()
+        br.record_success()
+        _bump(label, "ok")
+        break
+    else:  # pragma: no cover - the loop always returns or raises
+        raise LoaderError(f"HTTP {last_status}")
+    if r is None:  # pragma: no cover
+        raise LoaderError(f"HTTP {last_status}")
     # The response is text/remix-deferred with no charset, so requests would decode it as
     # latin-1 and mangle every Korean title. Always decode UTF-8 ourselves.
     text = r.content.decode("utf-8", errors="replace")

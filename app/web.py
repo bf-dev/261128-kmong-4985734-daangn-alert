@@ -7,7 +7,7 @@ from flask import (Flask, abort, flash, jsonify, redirect, render_template, requ
                    session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import config, db, poller, state
+from . import config, daangn, db, poller, state, throttle
 
 KST = timezone(timedelta(hours=9))
 app = Flask(__name__)
@@ -374,7 +374,11 @@ def healthz():
     # A poller that stopped cycling is not healthy even when the web process answers: on
     # 2026-11-29 /healthz said ok for an hour while no cycle ran.
     stalled = age is not None and age > config.HEALTH_MAX_AGE_SEC
+    br = throttle.breaker()
+    lim = throttle.limiter()
+    throttled = br.is_open()
     body = {
+        # A throttle pause is healthy: cycles keep completing, no requests go out.
         "ok": not stalled,
         "app": "daangn-keyword-alert",
         "version": config.APP_VERSION,
@@ -386,6 +390,16 @@ def healthz():
         "globalOn": poller.global_enabled(),
         "telegram": {"ok": st.telegram_ok, "bot": st.bot_username, "error": st.telegram_error},
         "lastError": st.last_error,
+        # Rate-limit state. `throttled` / `throttledUntil` is a deliberate pause, never an error.
+        "throttled": throttled,
+        "throttledUntil": br.until_iso() if throttled else None,
+        "throttledCycles": st.throttled_cycles,
+        "ratePerSec": round(lim.rate, 3),
+        "rateLimitBase": config.RATE_LIMIT_RPS,
+        "recentThrottles": lim.recent(),
+        "breakerOpens": br.opened,
+        "proxies": daangn.proxy_count(),
+        "proxyStats": daangn.proxy_stats(),
     }
     return jsonify(body), (503 if stalled else 200)
 

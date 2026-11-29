@@ -21,7 +21,7 @@ from typing import Any
 
 import requests
 
-from . import artifacts, config, daangn, db, state, telegram
+from . import artifacts, config, daangn, db, state, telegram, throttle
 
 KST = timezone(timedelta(hours=9))
 _pool: ThreadPoolExecutor | None = None
@@ -56,6 +56,10 @@ class State:
         self.telegram_error: str | None = None
         self.empty_since: str | None = None
         self.bot_username: str | None = None
+        # Rate-limit state: a Daangn throttle pause is NOT an error and must not look like one.
+        self.throttled_until: str | None = None
+        self.throttled_cycles: int = 0
+        self.throttle_total: int = 0
 
 
 STATE = State()
@@ -153,6 +157,20 @@ def run_cycle() -> dict[str, Any]:
         STATE.last_cycle_ms = int((time.time() - started) * 1000)
         return summary
 
+    # Daangn is throttling us: complete the cycle without any request. The cycle clock stays
+    # fresh (so /healthz is ok, not stalled) and no incident is raised, because a rate-limit
+    # pause is expected behaviour, not a site change or a dead poller.
+    br = throttle.breaker()
+    if br.is_open():
+        summary["throttled"] = True
+        STATE.throttled_cycles += 1
+        STATE.throttled_until = br.until_iso()
+        STATE.last_error = None
+        STATE.last_cycle_at = db.iso()
+        STATE.last_cycle_epoch = time.time()
+        STATE.last_cycle_ms = int((time.time() - started) * 1000)
+        return summary
+
     # One keyword -> several queries: the keyword itself plus QUERY_SUFFIXES variants. Each is a
     # separate ranked window on Daangn's side, so the union sees far more of the index; a fresh
     # listing only has to rank inside one of them.
@@ -179,6 +197,11 @@ def run_cycle() -> dict[str, Any]:
             for article in rows:
                 seen_here.setdefault(article.get("id"), query)
             merged[kw["id"]].extend(rows)
+        except daangn.ThrottledError as exc:
+            # Rate limited, not a site change. Counted separately so a throttle burst never
+            # becomes `all N search requests failed`.
+            summary["throttled_requests"] = summary.get("throttled_requests", 0) + 1
+            errors[kw["id"]] = exc
         except daangn.SchemaError as exc:
             errors[kw["id"]] = exc
             summary["schema_errors"] += 1
@@ -196,13 +219,22 @@ def run_cycle() -> dict[str, Any]:
     record_sightings(keywords, merged, time.time())
 
     summary["keywords"] = len(keywords)
-    if summary["fetch_errors"] == len(jobs):
+    throttled = summary.get("throttled_requests", 0)
+    if summary["fetch_errors"] == len(jobs) and not throttled:
         STATE.failed_cycles += 1
         STATE.last_error = f"all {len(jobs)} search requests failed"
         STATE.last_error_at = db.iso()
+    elif throttled and summary["fetch_errors"] + throttled == len(jobs):
+        # Every request was refused by the rate limiter: pause, do not report a failure.
+        summary["throttled"] = True
+        STATE.failed_cycles = 0
+        STATE.last_error = None
+        STATE.throttled_until = br.until_iso()
+        STATE.throttle_total += throttled
     else:
         STATE.failed_cycles = 0
         STATE.last_error = None
+        STATE.throttled_until = br.until_iso()
 
     now = datetime.now(timezone.utc)
     send_blocked = False
@@ -393,6 +425,11 @@ def check_stall() -> bool:
 
 
 def evaluate_watchdog(summary: dict[str, Any]) -> None:
+    # A deliberate throttle pause is expected behaviour: no incident while the breaker is open
+    # (stale-data incidents would otherwise fire on every long pause).
+    if throttle.breaker().is_open():
+        return
+
     if STATE.failed_cycles >= config.FAILED_CYCLES:
         raise_incident("all_requests_failing",
                        f"{STATE.failed_cycles} consecutive cycles failed. last error: {STATE.last_error}")
@@ -429,7 +466,10 @@ def summary_text() -> str:
         f"last_fresh={STATE.last_fresh_at} last_alert={STATE.last_alert_at} "
         f"fetch_errors={STATE.fetch_errors} schema_errors={STATE.schema_errors} "
         f"telegram_ok={STATE.telegram_ok} telegram_error={STATE.telegram_error} "
-        f"failed_cycles={STATE.failed_cycles} global_on={db.kv_get('global_on', '1')}"
+        f"failed_cycles={STATE.failed_cycles} global_on={db.kv_get('global_on', '1')} "
+        f"throttled_until={STATE.throttled_until} throttle_total={STATE.throttle_total} "
+        f"rate={throttle.limiter().rate:.2f} proxies={daangn.proxy_count()} "
+        f"proxy_stats={daangn.proxy_stats()}"
     )
 
 

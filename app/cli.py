@@ -13,7 +13,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import artifacts, config, daangn, db, defaults, poller, state, telegram
+from . import artifacts, config, daangn, db, defaults, poller, state, telegram, throttle
 
 
 def cmd_db_info(_a):
@@ -235,6 +235,137 @@ def cmd_set_chat(a):
     print("chat id set")
 
 
+# --- rate-limit probes ---------------------------------------------------
+
+def _probe_queries():
+    """The exact 162 query strings a wide cycle issues: 18 keywords x (base + 8 variants)."""
+    variants = ["가방", "지갑", "정품", "백", "옷", "자켓", "코트", "신발"]
+    out = []
+    for kw in defaults.DEFAULT_KEYWORDS:
+        out.append(kw)
+        out.extend(f"{kw} {v}" for v in variants)
+    return out
+
+
+def cmd_throttle_info(_a):
+    import time as _t
+    lim, br = throttle.limiter(), throttle.breaker()
+    print(json.dumps({
+        "rate": round(lim.rate, 3),
+        "baseRate": lim.base_rate,
+        "capacity": lim.capacity,
+        "throttlesRecent5m": lim.recent(),
+        "throttleEvents": lim.throttle_events,
+        "breakerOpen": br.is_open(),
+        "breakerUntil": br.until_iso(),
+        "breakerOpens": br.opened,
+        "proxies": daangn.proxy_count(),
+        "proxyStats": daangn.proxy_stats(),
+        "recentSightCount": len(db.rows("SELECT 1 FROM sightings WHERE first_seen_at > ?",
+                                        ((datetime.now(timezone.utc) - timedelta(minutes=10))
+                                         .isoformat(timespec="seconds"),))),
+        "now": _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime()),
+    }, ensure_ascii=False))
+
+
+def cmd_proxy_probe(a):
+    """Per-endpoint health: country, warm-up, N requests, status/median/size/ids."""
+    import statistics
+    stats = []
+    proxies = config.PROXIES
+    if not proxies:
+        print(json.dumps({"error": "PROXIES is empty"}))
+        return 1
+    for idx, proxy in enumerate(proxies, 1):
+        label = f"p{idx}"
+        row = {"proxy": label}
+        sess = daangn._new_session(proxy)
+        try:
+            t0 = time.time()
+            r = sess.get("http://ip-api.com/json/?fields=status,country,countryCode,isp,query", timeout=20)
+            row["country"] = r.json().get("countryCode")
+            row["warm"] = round(time.time() - t0, 2)
+            t0 = time.time()
+            r = sess.get(config.SEARCH_URL,
+                         params={"q": "샤넬", "_data": config.SEARCH_DATA_ROUTE}, timeout=40)
+            row["first"] = round(time.time() - t0, 2)
+            rows = []
+            for _ in range(max(1, a.count)):
+                t0 = time.time()
+                r = sess.get(config.SEARCH_URL,
+                             params={"q": "샤넬", "_data": config.SEARCH_DATA_ROUTE}, timeout=40)
+                dt = time.time() - t0
+                try:
+                    n = len(json.loads(r.content.decode("utf-8", "replace")).get("buySellArticles") or [])
+                except Exception:
+                    n = -1
+                rows.append({"status": r.status_code, "sec": round(dt, 2),
+                             "bytes": len(r.content), "ids": n})
+            row["requests"] = rows
+            row["medianSec"] = round(statistics.median(x["sec"] for x in rows), 2)
+            row["statuses"] = sorted({x["status"] for x in rows})
+            row["ids"] = sorted({x["ids"] for x in rows})
+            row["bytes"] = sorted({x["bytes"] for x in rows})
+        except Exception as exc:
+            row["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+        finally:
+            sess.close()
+        stats.append(row)
+        print(json.dumps(row, ensure_ascii=False), flush=True)
+    return stats
+
+
+def cmd_proxy_load(a):
+    """Sustained load through the real fetcher: per-endpoint status, 429/403/5xx, integrity."""
+    import threading
+    queries = _probe_queries()
+    rate = a.rps if a.rps > 0 else config.RATE_LIMIT_RPS
+    throttle.configure(rate=rate)
+    counts = {"ok": 0, "throttled": 0, "schema": 0, "error": 0, "records": 0, "bad": 0}
+    lock = threading.Lock()
+    stop_at = time.time() + a.seconds
+    cursor = {"i": 0}
+
+    def worker():
+        while time.time() < stop_at:
+            with lock:
+                q = queries[cursor["i"] % len(queries)]
+                cursor["i"] += 1
+            try:
+                rows = daangn.fetch_articles(q)
+                with lock:
+                    counts["ok"] += 1
+                    counts["records"] += len(rows)
+                    if len(rows) < 50:      # collapsed window: a block page or an empty shell
+                        counts["bad"] += 1
+            except daangn.ThrottledError:
+                with lock:
+                    counts["throttled"] += 1
+            except daangn.SchemaError:
+                with lock:
+                    counts["schema"] += 1
+            except Exception:
+                with lock:
+                    counts["error"] += 1
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, a.workers))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=a.seconds + 120)
+    out = {
+        "seconds": a.seconds, "workers": a.workers, "targetRps": rate,
+        "queries": len(queries), "counts": counts,
+        "proxyStats": daangn.proxy_stats(),
+        "breakerOpen": throttle.breaker().is_open(),
+        "breakerOpens": throttle.breaker().opened,
+        "finalRate": round(throttle.limiter().rate, 3),
+        "throttles": throttle.limiter().recent(),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="app.cli")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -273,6 +404,15 @@ def main(argv=None):
     c = sub.add_parser("set-chat")
     c.add_argument("chat_id")
     c.set_defaults(fn=cmd_set_chat)
+    sub.add_parser("throttle-info").set_defaults(fn=cmd_throttle_info)
+    c = sub.add_parser("proxy-probe")
+    c.add_argument("--count", type=int, default=3)
+    c.set_defaults(fn=cmd_proxy_probe)
+    c = sub.add_parser("proxy-load")
+    c.add_argument("--seconds", type=int, default=120)
+    c.add_argument("--workers", type=int, default=24)
+    c.add_argument("--rps", type=float, default=0)
+    c.set_defaults(fn=cmd_proxy_load)
     a = p.parse_args(argv)
     db.connect()
     return a.fn(a) or 0
