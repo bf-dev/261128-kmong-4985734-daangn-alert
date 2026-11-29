@@ -110,12 +110,12 @@ def run_cycle() -> dict[str, Any]:
     # One keyword -> several queries: the keyword itself plus QUERY_SUFFIXES variants. Each is a
     # separate ranked window on Daangn's side, so the union sees far more of the index; a fresh
     # listing only has to rank inside one of them.
-    pool = list(config.QUERY_VARIANTS) or list(config.QUERY_SUFFIXES)
+    variant_pool = list(config.QUERY_VARIANTS) or list(config.QUERY_SUFFIXES)
     suffixes: list[str] = []
-    if pool:
-        slots = max(1, min(config.VARIANT_SLOTS, len(pool)))
-        start = (STATE.cycles * slots) % len(pool)
-        suffixes = [pool[(start + i) % len(pool)] for i in range(slots)]
+    if variant_pool:
+        slots = max(1, min(config.VARIANT_SLOTS, len(variant_pool)))
+        start = (STATE.cycles * slots) % len(variant_pool)
+        suffixes = [variant_pool[(start + i) % len(variant_pool)] for i in range(slots)]
     jobs: list[tuple[Any, str]] = []
     for kw in keywords:
         if STATE.cycles % config.BASE_EVERY == 0:
@@ -342,6 +342,16 @@ def run_forever() -> None:
         except Exception as exc:  # never let the loop die
             STATE.last_error = f"cycle crashed: {exc.__class__.__name__}: {exc}"
             STATE.last_error_at = db.iso()
+            # A crash before the request stage never touches failed_cycles, so count it here:
+            # on 2026-11-29 a shadowed name crashed every cycle for 65 minutes while /healthz
+            # kept answering ok and no incident was raised.
+            STATE.failed_cycles += 1
+            if STATE.failed_cycles >= config.FAILED_CYCLES:
+                try:
+                    raise_incident("cycle_crash",
+                                   f"{STATE.failed_cycles} consecutive cycles crashed. last: {STATE.last_error}")
+                except Exception:
+                    pass
         now = time.time()
         if now - last_prune > 3600:
             try:
