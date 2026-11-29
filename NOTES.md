@@ -1074,6 +1074,29 @@ Over the 29.7-min window (`/healthz` sampled every 30 s): 6,320 requests, 1,613 
 Alerts: 19-20 sent, 0 duplicate article ids, 0 error rows; of the 18 listings CREATED inside the
 window, 12 were alerted and 0 were dropped by the age cap.
 
+### Steady state, 30 min after the pass (S1 18:26:56Z -> S2 18:57:00Z)
+
+`feed_stats` carries only each region's last sweep time, so the interval is measured from two
+snapshots 30.1 min apart: 97.0% of the 5,119 regions were swept again inside the gap, and for
+those the interval was median 31.9 min, p90 32.2, max 52.0 (the tail is the yield-adaptive
+revisits: hot 동 come back in 3-20 min and push a few cold ones past the gap).
+
+| | before | after |
+|---|---|---|
+| regions older than 30 min | 49% | **3.0%** |
+| region age median / p90 / max | 28.6 / 52.0 / 57.6 min | **14.2 / 26.3 / 31.9 min** |
+| cold revisit interval | ~57-60 min | **~32 min median** |
+
+### Probing the fleet from main lies about the SMILESERV nodes
+
+From 18:27Z on, a fresh python-requests session on **main** gets `429 0 Error from cloudfront`
+from external-2 and external-8 on `/kr/search/buy-sell/` (with or without Accept-Language, with
+or without a cookie, three attempts in one session), while **the same request from inside the
+production container through the same proxy and the same URL is 200 with the region feed**
+(283 ids for 개포1동, 273 for 개포3동, 43 shared). The container kept 0 throttles across the whole
+run. So: verify egress health from the container (`ssh server-gate exec <app> python - <<EOF`), not
+from main, and do not conclude from a main-side 429 that an egress is blocked.
+
 ### Memory is the wall for a bigger sweep, not the worker count
 
 The container's cgroup limit is 384 MiB and the process already holds 327-370 MiB anon with 16
