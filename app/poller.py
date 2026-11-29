@@ -93,7 +93,8 @@ def run_cycle() -> dict[str, Any]:
     started = time.time()
     STATE.cycles += 1
     STATE.alerts_cycle = 0
-    summary: dict[str, Any] = {"alerts": 0, "keywords": 0, "fetch_errors": 0, "schema_errors": 0}
+    summary: dict[str, Any] = {"alerts": 0, "keywords": 0, "fetch_errors": 0, "schema_errors": 0,
+                                "off_keyword": 0}
 
     if not global_enabled():
         STATE.last_cycle_at = db.iso()
@@ -166,6 +167,9 @@ def run_cycle() -> dict[str, Any]:
                 STATE.last_fresh_at = db.iso()
         for article in res:
             if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN, now):
+                continue
+            if not daangn.keyword_hit(kw["keyword"], article):
+                summary["off_keyword"] = summary.get("off_keyword", 0) + 1
                 continue
             if db.is_seen(article["id"]):
                 continue

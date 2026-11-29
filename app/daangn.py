@@ -168,3 +168,26 @@ def fresh(article: dict[str, Any], max_age_min: int, now: datetime | None = None
     age = now - created
     # A slightly future timestamp (clock skew on their side) still counts as fresh.
     return age <= timedelta(minutes=max_age_min) and age >= -timedelta(minutes=10)
+
+# Daangn's search is fuzzy: a query for 샤넬 also returns watches and wallets whose text never
+# mentions it (measured 2026-11-28: a 태그호이어 watch and a 로우로우 wallet were alerted under
+# 샤넬/로에베). Every alert must actually mention the keyword, so the text is checked here.
+ALIASES = {
+    "고야드": ["goyard"], "보테가": ["bottega"], "발렌시아가": ["balenciaga"],
+    "몽클레르": ["moncler"], "프라다": ["prada"], "다미아니": ["damiani"],
+    "샤넬": ["chanel"], "루이비통": ["louis vuitton", "louisvuitton"],
+    "에르메스": ["hermes", "hermès"], "디올": ["dior"], "구찌": ["gucci"],
+    "셀린느": ["celine", "céline"], "로에베": ["loewe"], "마르니": ["marni"],
+    "생로랑": ["saint laurent", "ysl"], "펜디": ["fendi"], "버버리": ["burberry"],
+    "발렌시아": ["balenciaga"],
+}
+
+
+def keyword_hit(keyword: str, article: dict[str, Any]) -> bool:
+    """True when the listing's own text mentions the keyword (or its latin name)."""
+    text = ((article.get("title") or "") + " " + (article.get("content") or "")).casefold()
+    if not text.strip():
+        return True                      # nothing to judge by; keep it
+    terms = [keyword.casefold()] + [a.casefold() for a in ALIASES.get(keyword, [])]
+    return any(t and t in text for t in terms)
+

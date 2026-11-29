@@ -111,3 +111,16 @@ class CaptionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeywordHitTests(unittest.TestCase):
+    def test_title_and_content(self):
+        self.assertTrue(daangn.keyword_hit("샤넬", article(title="샤넬 클래식")))
+        self.assertTrue(daangn.keyword_hit("샤넬", article(title="명품 가방", content="샤넬 정품")))
+        self.assertFalse(daangn.keyword_hit("샤넬", article(title="태그호이어 아쿠아레이서",
+                                                            content="실버 스틸 시계")))
+
+    def test_latin_alias(self):
+        self.assertTrue(daangn.keyword_hit("디올", article(title="DIOR 카펜터 진")))
+        self.assertTrue(daangn.keyword_hit("루이비통", article(title="Louis Vuitton 스피디")))
+        self.assertFalse(daangn.keyword_hit("로에베", article(title="로우로우 타임리스 월렛")))
