@@ -1007,6 +1007,88 @@ the cold tail every ~45-80. A brand listing in a cold 동 can still be missed. C
 ### (i) Knobs
 
 `FEED_ENABLED` (1 live), `FEED_REGIONS_PER_CYCLE` (100), `FEED_REVISIT_MIN_SEC` (180),
-`FEED_REVISIT_MAX_SEC` (2700), `SIGHTING_EXPORT_LIMIT` (8000), `RATE_LIMIT_RPS` (2.0),
-`PROXIES` (p1,p3). Inspect: `python -m app.cli feed-status`, `feed-probe --regions N`,
+`FEED_REVISIT_MAX_SEC` (2700), `SIGHTING_EXPORT_LIMIT` (8000). Since the 2026-11-29 evening
+deploy `RATE_LIMIT_RPS` is 4.0 over four egresses (`PROXIES` p1..p4, ~0.9 req/s each); see the
+"4 KR egresses" section at the end of this file. Inspect: `python -m app.cli feed-status`, `feed-probe --regions N`,
 `coverage --minutes N`; `/healthz` `coverage.feed*`.
+
+## 2026-11-29 17:54Z deploy (commit 55018dd, APP_VERSION stays 1.9.1): 4 KR egresses, 2 -> 4 req/s
+
+Task 495c8839. The 30-minute alert cap was capacity-bound, not policy-bound: at 2 req/s one
+uniform pass over the 5,119 동 took ~57 min, 49% of regions were older than 30 min, and a
+brand-new listing in the cold tail could be first seen after the cap (observed <1%, one at 43 min).
+
+### The house fleet had more egresses than it looked (measured 2026-11-29 17:1x-17:4xZ)
+
+Only four of the eight nodes answer at all (external-3/4/5/7 are office Windows PCs, offline for
+days, and all four share one public IP anyway). Their Daangn behaviour differs by URL:
+
+| egress | exit IP | `/kr/buy-sell/` (the 301 hop) | `/kr/search/buy-sell/` (the feed) |
+|---|---|---|---|
+| external-1 | 13.124.160.237 (AWS 서울) | 301 -> 200 | 200 |
+| external-6 | 1.234.36.134 (SK Broadband) | 301 -> 200 | 200 |
+| external-2 | 115.68.232.141 (SMILESERV) | **429, 0 bytes, CloudFront** | **200, region feed** |
+| external-8 | 49.247.139.101 (SMILESERV) | **429, 0 bytes, CloudFront** | **200, region feed** |
+
+The SMILESERV IPs were never unusable: they are refused only on the `/kr/buy-sell/` redirect
+behaviour, whose CloudFront WAF answers a 0-byte 429 (`X-Cache: Error from cloudfront`,
+`X-Amz-Cf-Pop: ICN57-P6`) while the same IP gets 200 with a region-correct feed from the direct
+path. `FEED_URL` now points at `https://www.daangn.com/kr/search/buy-sell/` (regression test
+`tests/test_feed.py::FeedUrlTest`), which removes the hop, saves one request per region out of the
+rate budget, and lets both SMILESERV nodes serve the sweep.
+
+Egress verification, one at a time, 150 s at exactly 1.0 req/s with 4 concurrent workers (feed
+only): external-1 152/152 200, external-2 152/152 200, external-8 152/152 200; latency median
+2.0 s, p90 3.5 s on all three. Caution for the keyword path: a *sequential* mixed probe that put
+`?q=` in every fourth slot got 429s on the keyword URL on both SMILESERV nodes while the feed URL
+stayed 200. In production each egress serves keyword queries at only ~0.08 req/s and none 429s
+(below); do not drive the keyword path hard on those IPs.
+
+### Live config
+
+`PROXIES` = external-1, external-6, external-2, external-8 (p1..p4), `RATE_LIMIT_RPS=4.0`
+(0.9 per egress measured), `FETCH_WORKERS=16`, `FEED_REGIONS_PER_CYCLE=100`, `POLL_INTERVAL_SEC=15`,
+`ALERT_MAX_AGE_MIN=30`, `FEED_REVISIT_MAX_SEC=2700`; keywords, price filters (디올 55555),
+`TELEGRAM_CHAT_ID` and the Artifacts reporting untouched.
+
+### Measured: a uniform pass in 29.8 min, 1.9% of regions older than 30 min
+
+First pass after the deploy (queue starts empty: `feed_stats` is deliberately NOT restored by the
+state import, and the first pass is what a uniform sweep is):
+
+| | before (2 egresses, 2.0 rps) | 3 egresses (17:42-17:53Z) | after (4 egresses, 17:54Z) |
+|---|---|---|---|
+| configured / achieved req/s | 2.0 / ~1.5 | 3.0 / 2.76 | 4.0 / **3.55** |
+| feed regions/s | ~1.2 | 2.38 | **2.86** |
+| uniform pass over 5,119 동 | ~57 min | ~36 min (projected) | **29.8 min (measured)** |
+| region age median / p90 / max | 28.6 / 52.0 / 57.6 min | - | **15.6 / 27.2 / 30.1 min** |
+| regions older than 30 min | 49% | - | **1.9%** |
+
+The 30-minute goal is the *feed* rate, not the configured total: keyword queries are ~20% of the
+requests (16 keywords, `VARIANT_SLOTS=1`, `BASE_EVERY=2` = 24 per cycle against 100 feed regions)
+and the achieved rate is ~89% of the configured one, so three egresses at 3.0 land at ~36 min.
+Four egresses at ~0.9 each are what fits a national pass inside 30 min.
+
+Over the 29.7-min window (`/healthz` sampled every 30 s): 6,320 requests, 1,613 on EACH egress
+(p1/p2/p3/p4), **0 x 429, 0 errors, 0 breaker opens, 0 feedErrors, 0 quarantines**, 62 cycles.
+Alerts: 19-20 sent, 0 duplicate article ids, 0 error rows; of the 18 listings CREATED inside the
+window, 12 were alerted and 0 were dropped by the age cap.
+
+### Memory is the wall for a bigger sweep, not the worker count
+
+The container's cgroup limit is 384 MiB and the process already holds 327-370 MiB anon with 16
+workers and 100 regions (`memory.stat anon`, measured 17:45-18:25Z, peak 382 MB). This is the same
+wall that OOM-killed 32 workers with 200 regions; `FEED_REGIONS_PER_CYCLE` cannot go up until the
+container memory limit does (nw-deploy has no command to change it after create).
+
+### Revisit (bad third egress) procedure
+
+If a later probe shows a SMILESERV node refused on the direct path too, drop it from `PROXIES` and
+set `RATE_LIMIT_RPS` back to 3.0: the three remaining egresses still give ~36 min, no downtime, no
+state change (the queue rebuilds itself).
+
+### Ops notes
+
+- p3/p4 live on external-2 and external-8. external-8 is customer 1182242's VPS and already the
+  house Kmong egress; external-2 is ours. Each carries ~0.9 req/s = ~6 Mbps.
+- The old `env.wide` note in this file mentions only p1/p3; the live env now has four.
