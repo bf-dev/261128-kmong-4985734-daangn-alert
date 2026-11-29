@@ -26,7 +26,7 @@ project under `/home/ubuntu/Documents/`, and this app is built by Coolify from G
 
 `CUSTOMER_ID=4985734`, `APP_VERSION`, `PUBLIC_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`,
 `ADMIN_USER`, `ADMIN_PASSWORD_HASH`, `SESSION_SECRET`, `DATA_DIR=/app/data`,
-`POLL_INTERVAL_SEC=22`, `FETCH_WORKERS=8`, `ALERT_MAX_AGE_MIN=30`, `STALL_MINUTES=90`,
+`POLL_INTERVAL_SEC=22`, `FETCH_WORKERS=8`, `ALERT_MAX_AGE_MIN=30`, `COLD_START_MAX_SENDS=3`, `STALL_MINUTES=90`,
 `SEED_DEFAULTS=0`, `STATE_IMPORT_TOKEN` (deploy-time state restore; value in
 `~/.config/daangn-4985734/state-token` and in the env file). Optional: `OPS_TELEGRAM_BOT_TOKEN`,
 `OPS_TELEGRAM_CHAT_ID`.

@@ -743,3 +743,77 @@ The customer could not log into the settings page (「아이디나 비번 틀리
   `POST /keywords/15/delete`, `POST /keywords/add`, and `POST /account/password`. So the live count
   went 18 (task snapshot) -> 17 (export) -> about 14 active now. That is the customer's own
   curation; the state itself (seen 2978, alerts 1000, send_count continuation) was preserved.
+
+## 1.8.0 (2026-11-29) alert coverage: brand spelling variants + cold-start window
+
+Read-only audit of the 11:33Z boot (12:04Z): 89 distinct articles created after the boot were in
+`sightings`, 80 sent, 9 never sent. Six were 디올 cheap cosmetics (the customer's price_min 55555,
+below), one was a real 몽클레어 listing written 몽클레르 (dropped by the literal keyword filter),
+two were Daangn fuzzy noise the filter correctly rejected (온러닝 파프, 캐티랭 코트).
+
+### (a) keyword filter, measured before/after
+
+Sample: one base query per active keyword + the 6 customer-added brands, 23 queries, 6,338 live
+results (2026-11-29 ~12:1xZ). Old filter accepted 6,072 (95.8%), the new one 6,321 (99.7%),
++249 recovered (3.9%):
+
+| keyword | recovered | why |
+|---|---|---|
+| 몽클레르 | +201 | listing text said 몽클레어 (the other Hangul spelling) |
+| 몽클레어 | +36 | text said 몽클레르 / 몽글레어 / 몽.클.레.어 |
+| 스톤아일랜드 | +6 | written "스톤 아일랜드" |
+| 생로랑 | +3 | "생 로랑", "입생노랑" |
+| 불가리 | +2 | written "BVLGARI" (no latin alias before) |
+| 톰브라운 | +1 | written "톰 브라운" |
+
+All 249 were reviewed by hand: every one names the brand. **0 unrelated titles newly accepted.**
+The 17 still-rejected titles of that sample are the Daangn fuzzy noise the filter exists for
+(온러닝 러닝화 for 몽클레어, 캐티랭 코트 and 트리오페 티셔츠 for 셀린느, 다이아몬드 목걸이 and
+다이아미 귀걸이 for 다미아니, "스톤 반집업" for 스톤아일랜드, a 몽클레어 패딩 under 톰브라운).
+
+Rules in `app/daangn.py` (`match_kind`): folding (casefold + every separator removed) so spacing,
+dots and punctuation stop mattering; an explicit Hangul/latin table per brand (`ALIASES` now lists
+몽클레어/몽글레어/몽크레르 for 몽클레르 and the reverse, 셀린/셀리느/씨엘린, BVLGARI 말고
+bvlgari/bulgari, 크롬하트, thom browne, stone island, wooyoungmi ...); and one measured rule: a
+pure-Hangul keyword of 4+ syllables also matches a same-length window one syllable away whose first
+two syllables are identical (몽클레르/몽클레어, 루이비통/루이뷔통). 2-syllable keywords get no fuzzy
+rule and 2-character aliases need a word boundary (마셀린 must not be 셀린느). Alert age, repost
+rule, and the per-keyword filters are untouched.
+
+Reproduce: `python -m app.cli match-check --keyword 몽클레어` (live window, counts by rule),
+`python -m app.cli match-check --keyword 몽클레르 --title "몽클레어 마야 패딩"` (one decision).
+
+### (c) cold start: what was actually wrong
+
+No separate starvation path. From the live DB, every eligible listing of the customer's new
+keywords (폴 크롬하츠/우영미/톰브라운/스톤아일랜드/불가리: created after the keyword was added and
+first seen within 10 min) was sent; their first sends were 8.5-24 min after the add because that is
+when the first qualifying listing appeared. Two real losses sat behind it:
+
+- `COLD_START_MIN` (10) dropped any listing first seen more than 10 minutes after posting. Measured
+  first-sight lag for the new keywords: p50 264-563s, p90 497-719s, so the tail was dropped even
+  though it was inside the 30-minute alert window.
+- a candidate that lost its first cycle (Telegram 429, a flush break, _attempts) was dropped for good
+  on the next cycle once it passed 10 minutes.
+
+1.8.0 removes the 10-minute cap. A keyword with send_count 0 alerts on listings created at/after it
+was added and inside `ALERT_MAX_AGE_MIN` (30), newest first, at most `COLD_START_MAX_SENDS` (3) per
+cycle. The add-time cutoff is what prevents a backlog dump, the per-cycle cap is what prevents a
+wall of cards on the first poll, and after the first send the keyword is established. Candidates
+are now deduped by article id *before* any budget is applied (the same listing comes back in ~6
+query windows of one keyword, and three copies of it used to consume a cold keyword's allowance).
+
+### (d) 디올 price_min=55555 is the customer's own setting
+
+Nineteen state snapshots from 2026-11-28T18:23Z to 2026-11-29T11:32Z all have `price_min: null` for
+디올; the live DB has 55555. The access log shows `POST /keywords/10/update` at 20:34:56 KST
+(11:34:56Z) and twice more at 20:37:35-36 KST. No code or template default produces 55555 (the add
+and edit forms only carry what was typed; the input is `placeholder="최저"` with no value). Left
+exactly as the customer set it. It rejects 립글로우/세럼/파우치/쿠션 under 55,555원 by design.
+
+### Ops additions
+
+`python -m app.cli coverage [--since ISO | --minutes N]` prints the audit's own numbers (distinct
+articles created in the window, sent, sent within 180s, lag median/p90, seen-without-send,
+never-sent + examples). `/healthz` gained a `coverage` block (matchedVariants, offKeyword,
+coldBacklogSkipped, coldDeferred) counted since boot.

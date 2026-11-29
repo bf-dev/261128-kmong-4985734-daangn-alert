@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.7.2")
+APP_VERSION = os.environ.get("APP_VERSION", "1.8.0")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -79,11 +79,17 @@ ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings old
 SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)
 
 # Alerting guards
-COLD_START_MIN = _int("COLD_START_MIN", 10)        # first poll of a keyword: only this recent
 MAX_SENDS_PER_CYCLE = _int("MAX_SENDS_PER_CYCLE", 15)
 # A keyword that has never sent anything only alerts on listings created after it was added, so
 # adding a keyword (or restoring state on a fresh container) can never dump the existing backlog.
 COLD_WINDOW_ONLY = os.environ.get("COLD_WINDOW_ONLY", "1") not in ("0", "false", "no")
+# ...and at most this many the first time, newest first, so a first poll cannot post a wall of
+# cards. The old COLD_START_MIN age cap (only listings first seen within 10 minutes of posting)
+# is gone: on 2026-11-29 it dropped every listing a quiet brand's new keyword found 10-30 minutes
+# after posting, which is most of them, so 몽클레어/우영미 took ~24 minutes to send anything while
+# active keywords sent normally. ALERT_MAX_AGE_MIN (30) is the real bound, and the add-time
+# cutoff above is what prevents a backlog dump.
+COLD_START_MAX_SENDS = _int("COLD_START_MAX_SENDS", 3)
 # Daangn's 끌올 (bump) keeps the original createdAt and sets boostedAt. A bumped listing older than
 # this is a repost of an existing post, not a new one, so it is marked seen without an alert.
 # The guard below matters: Daangn also stamps boostedAt on EVERY new post, equal to createdAt

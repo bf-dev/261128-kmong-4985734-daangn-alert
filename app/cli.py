@@ -216,6 +216,101 @@ def cmd_sight_stats(a):
     return 0
 
 
+def cmd_coverage(a):
+    """Coverage audit for brand-new listings, in the window the 2026-11-29 audit used.
+
+    Every article Daangn returned that was created at/after `--since` (default: this boot) is
+    classified by what happened to it: sent, marked seen without a send (a real 끌올 repost), or
+    never sent at all. `--minutes` turns the window into a sliding one. This is the number the
+    customer cares about: a listing created after the bot was watching, that matched a keyword,
+    and that never reached Telegram.
+    """
+    booted = db.kv_get("booted_at")
+    since = a.since or booted
+    if a.minutes:
+        since = (datetime.now(timezone.utc) - timedelta(minutes=a.minutes)).isoformat(timespec="seconds")
+    if not since:
+        print("no booted_at in kv and no --since/--minutes given", file=sys.stderr)
+        return 2
+    seen = {r["article_id"]: r["seen_at"] for r in db.rows("SELECT article_id, seen_at FROM seen")}
+    sent = {r["article_id"] for r in db.rows("SELECT DISTINCT article_id FROM alerts WHERE status='sent'")}
+    errored = {r["article_id"] for r in db.rows("SELECT DISTINCT article_id FROM alerts WHERE status!='sent'")}
+    rows_ = db.rows("SELECT article_id, keyword, created_at, first_seen_at, lag_seconds "
+                    "FROM sightings WHERE created_at >= ?", (since,))
+    by_id: dict[str, dict] = {}
+    for r in rows_:
+        if r["article_id"] not in by_id:
+            by_id[r["article_id"]] = dict(r)
+    buckets = {"sent": [], "seen_without_send": [], "send_error": [], "never_sent": []}
+    for aid, r in by_id.items():
+        if aid in sent:
+            buckets["sent"].append(r)
+        elif aid in errored:
+            buckets["send_error"].append(r)
+        elif aid in seen:
+            buckets["seen_without_send"].append(r)
+        else:
+            buckets["never_sent"].append(r)
+    lags = [r["lag_seconds"] for r in buckets["sent"] if r["lag_seconds"] is not None]
+    out = {
+        "since": since,
+        "booted_at": booted,
+        "app_version": config.APP_VERSION,
+        "distinct_articles_created_in_window": len(by_id),
+        "sent": len(buckets["sent"]),
+        "sent_within_180s": sum(1 for x in lags if x <= 180),
+        "sent_lag_median_s": _pct(lags, .5),
+        "sent_lag_p90_s": _pct(lags, .9),
+        "seen_without_send": len(buckets["seen_without_send"]),
+        "send_error": len(buckets["send_error"]),
+        "never_sent": len(buckets["never_sent"]),
+        "never_sent_share_pct": round(100 * len(buckets["never_sent"]) / len(by_id), 1) if by_id else None,
+        "never_sent_examples": [{"id": r["article_id"], "keyword": r["keyword"], "created_at": r["created_at"],
+                                 "first_seen_at": r["first_seen_at"]} for r in buckets["never_sent"][:12]],
+        "matched_variants_since_boot": poller.STATE.matched_variant,
+        "off_keyword_since_boot": poller.STATE.off_keyword,
+        "cold_backlog_skipped": poller.STATE.cold_backlog,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_match_check(a):
+    """Explain a keyword decision for one listing text or one live Daangn result.
+
+    python -m app.cli match-check --keyword 몽클레르 --title "몽클레어 마야 패딩"
+    python -m app.cli match-check --keyword 몽클레어 --article-id /kr/buy-sell/...
+    python -m app.cli match-check --keyword 몽클레어 --limit 20   # first 20 live results
+    """
+    if a.article_id:
+        rows_ = daangn.fetch_articles(a.keyword) if a.limit else []
+        hit = [x for x in rows_ if x["id"].startswith(a.article_id.rstrip("/"))]
+        if not hit:
+            print(json.dumps({"error": "article not in the live window for this keyword"}, ensure_ascii=False))
+            return 1
+        art = hit[0]
+        print(json.dumps({"keyword": a.keyword, "kind": daangn.match_kind(a.keyword, art),
+                          "title": art["title"]}, ensure_ascii=False))
+        return 0
+    if a.title or a.text:
+        art = {"title": a.title or "", "content": a.text or ""}
+        print(json.dumps({"keyword": a.keyword, "kind": daangn.match_kind(a.keyword, art),
+                          "fold_keyword": daangn.fold(a.keyword),
+                          "aliases": daangn._aliases_for(a.keyword)}, ensure_ascii=False))
+        return 0
+    rows_ = daangn.fetch_articles(a.keyword)
+    counts: dict[str, int] = {}
+    for x in rows_:
+        k = daangn.match_kind(a.keyword, x) or "none"
+        counts[k] = counts.get(k, 0) + 1
+    out = {"keyword": a.keyword, "window": len(rows_), "by_kind": counts,
+           "accepted_examples": [{"kind": daangn.match_kind(a.keyword, x), "title": x["title"]}
+                                 for x in rows_ if daangn.match_kind(a.keyword, x)][:a.limit],
+           "rejected_examples": [x["title"] for x in rows_ if not daangn.match_kind(a.keyword, x)][:a.limit]}
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_artifacts_test(_a):
     res = artifacts.report_sync("daangn-alert-devnote",
                                 "deploy smoke test from the container\n" + artifacts.diagnostics())
@@ -476,6 +571,17 @@ def main(argv=None):
     sub.add_parser("seed").set_defaults(fn=cmd_seed)
     sub.add_parser("run-once").set_defaults(fn=cmd_run_once)
     sub.add_parser("artifacts-test").set_defaults(fn=cmd_artifacts_test)
+    c = sub.add_parser("coverage", help="sent vs never-sent for brand-new listings")
+    c.add_argument("--since", default="", help="ISO time (default: this boot)")
+    c.add_argument("--minutes", type=int, default=0)
+    c.set_defaults(fn=cmd_coverage)
+    c = sub.add_parser("match-check", help="explain the keyword filter for a text or a live window")
+    c.add_argument("--keyword", required=True)
+    c.add_argument("--title", default="")
+    c.add_argument("--text", default="")
+    c.add_argument("--article-id", default="")
+    c.add_argument("--limit", type=int, default=10)
+    c.set_defaults(fn=cmd_match_check)
     c = sub.add_parser("send-card")
     c.add_argument("--keyword", required=True)
     c.add_argument("--chat", default="", help="one-off destination override (proof send)")

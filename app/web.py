@@ -404,6 +404,15 @@ def healthz():
         "healthyEgresses": daangn.healthy_egress_count(),
         "egressQuarantine": daangn.quarantined(),
         "proxyStats": daangn.proxy_stats(),
+        # Coverage counters since boot: how the keyword filter is treating Daangn's fuzzy
+        # results (accepted as another spelling of the brand vs rejected outright), and what the
+        # cold-start guard is holding back.
+        "coverage": {
+            "matchedVariants": st.matched_variant,
+            "offKeyword": st.off_keyword,
+            "coldBacklogSkipped": st.cold_backlog,
+            "coldDeferred": st.cold_deferred,
+        },
     }
     return jsonify(body), (503 if stalled else 200)
 

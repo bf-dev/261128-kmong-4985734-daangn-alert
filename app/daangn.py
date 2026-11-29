@@ -346,15 +346,138 @@ def fresh(article: dict[str, Any], max_age_min: int, now: datetime | None = None
 # Daangn's search is fuzzy: a query for 샤넬 also returns watches and wallets whose text never
 # mentions it (measured 2026-11-28: a 태그호이어 watch and a 로우로우 wallet were alerted under
 # 샤넬/로에베). Every alert must actually mention the keyword, so the text is checked here.
+#
+# The check is not a plain substring test any more: a brand written in the other common Hangul
+# spelling (몽클레르 / 몽클레어) or with different spacing (스톤 아일랜드 / 스톤아일랜드) used to be
+# counted as "not this keyword" and dropped. On 2026-11-29 an audit of one boot window found
+# 201 of 280 몽클레르 results written 몽클레어, and every one of them was discarded (13% of the
+# brand-new listings that matched an active keyword never alerted). So:
+#   1. the text and the term are folded (casefold + all separators removed), which fixes spacing,
+#      dots ("몽.클.레.어") and punctuation for free;
+#   2. a small explicit table lists the Hangul spellings of each brand next to its latin name;
+#   3. a narrow measured rule accepts a Hangul brand one syllable away from the keyword when the
+#      keyword has 4+ syllables and the first two syllables are identical (몽클레르/몽클레어,
+#      몽글레어, 루이비통/루이뷔통). Shorter keywords get no fuzzy rule: at 2-3 syllables one
+#      syllable is most of the name, and 마르니/마르디 or 셀린/마셀린 would start leaking in.
+# The rule never accepts a listing Daangn surfaced that does not name the brand: 온러닝 running
+# shoes, a 캐티랭 coat and 다이아미 earrings stay rejected (see tests/test_matching.py).
 ALIASES = {
-    "고야드": ["goyard"], "보테가": ["bottega"], "발렌시아가": ["balenciaga"],
-    "몽클레르": ["moncler"], "프라다": ["prada"], "다미아니": ["damiani"],
-    "샤넬": ["chanel"], "루이비통": ["louis vuitton", "louisvuitton"],
+    "고야드": ["goyard"], "보테가": ["bottega", "보테가베네타"], "발렌시아가": ["balenciaga"],
+    "몽클레르": ["moncler", "몽클레어", "몽글레어", "몽크레르"],
+    "프라다": ["prada", "쁘라다"], "다미아니": ["damiani"],
+    "샤넬": ["chanel"], "루이비통": ["louis vuitton", "louisvuitton", "루이뷔통"],
     "에르메스": ["hermes", "hermès"], "디올": ["dior"], "구찌": ["gucci"],
-    "셀린느": ["celine", "céline"], "로에베": ["loewe"], "마르니": ["marni"],
-    "생로랑": ["saint laurent", "ysl"], "펜디": ["fendi"], "버버리": ["burberry"],
+    "셀린느": ["celine", "céline", "셀린", "셀리느", "씨엘린"],
+    "로에베": ["loewe"], "마르니": ["marni"],
+    "생로랑": ["saint laurent", "saintlaurent", "ysl", "생노랑"],
+    "펜디": ["fendi"], "버버리": ["burberry", "바버리"],
     "발렌시아": ["balenciaga"],
+    # Added by the customer through the settings page on 2026-11-29 (same table, so a spelling
+    # variant alerts once instead of being dropped).
+    "몽클레어": ["moncler", "몽클레르", "몽글레어", "몽크레르"],
+    "크롬하츠": ["chrome hearts", "chromehearts", "크롬하트"],
+    "우영미": ["wooyoungmi"], "톰브라운": ["thom browne", "thombrowne"],
+    "스톤아일랜드": ["stone island", "stoneisland"], "불가리": ["bvlgari", "bulgari"],
 }
+
+# Every character that is whitespace or punctuation between words, so "스톤 아일랜드",
+# "스톤-아일랜드", "몽.클.레.어" and "Moncler 몽클레르" all fold to one run of letters.
+_FOLD_SEP = re.compile(r"[\s ·‧.\-_/\\,，、:;'\"`~!@#$%^&*+=|()\[\]{}<>?]+")
+_HANGUL_RUN = re.compile(r"[가-힣]+")
+# A 1-2 character term must be a whole word, not a slice of a longer Korean word.
+_WORD_BOUNDARY = r"(?<![0-9a-z가-힣])%s(?![0-9a-z가-힣])"
+
+
+def fold(text: str | None) -> str:
+    """casefold + drop every separator, so spacing and punctuation stop mattering."""
+    return _FOLD_SEP.sub("", (text or "").casefold())
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _syllable_variant_hit(keyword_sq: str, text_sq: str) -> bool:
+    """Keyword and text differ by exactly one Hangul syllable, same length, same first two.
+
+    Only for pure-Hangul keywords of 4 or more syllables. This is what recovers 몽클레르 /
+    몽클레어 (4 syllables, 1 apart) without making 2-3 syllable keywords fuzzy, where one
+    syllable is most of the name.
+    """
+    if len(keyword_sq) < 4 or len(_HANGUL_RUN.findall(keyword_sq)) != 1:
+        return False
+    if len("".join(_HANGUL_RUN.findall(keyword_sq))) != len(keyword_sq):
+        return False                      # the keyword itself has latin/digits in it: no rule
+    k = keyword_sq
+    for run in _HANGUL_RUN.findall(text_sq):
+        n = len(k)
+        for i in range(len(run) - n + 1):
+            window = run[i:i + n]
+            if window[:2] != k[:2]:
+                continue
+            if _levenshtein(window, k) == 1:
+                return True
+    return False
+
+
+def _aliases_for(keyword: str) -> list[str]:
+    if keyword in ALIASES:
+        return ALIASES[keyword]
+    key = fold(keyword)
+    for name, terms in ALIASES.items():
+        if fold(name) == key:
+            return terms
+    return []
+
+
+def _term_hit(term: str, text_plain: str, text_folded: str, is_keyword: bool = False) -> bool:
+    """Does this term appear in the listing text, tolerating spacing/punctuation variants?
+
+    A 3+ character term is compared against the folded text, so spacing, dots and punctuation
+    stop mattering (생 로랑, 몽.클.레.어, 몽클레어 vs 몽클레르). A 2-character keyword is
+    compared with spacing intact, which is how it always was. A 2-character alias (셀린 for
+    셀린느) must stand on its own word boundary: ordinary words such as 마셀린 would otherwise
+    count as the brand.
+    """
+    folded_term = fold(term)
+    if not folded_term:
+        return False
+    if len(folded_term) >= 3:
+        return folded_term in text_folded
+    if is_keyword:
+        return term.casefold().strip() in text_plain
+    return re.search(_WORD_BOUNDARY % re.escape(term.casefold().strip()), text_plain) is not None
+
+
+def match_kind(keyword: str, article: dict[str, Any]) -> str:
+    """Which rule made this listing count as the keyword, or "" when it does not.
+
+    "exact"  the keyword itself appears in the listing text
+    "alias"  a listed spelling/latin name appears (몽클레어 for 몽클레르, bvlgari for 불가리)
+    "variant" one Hangul syllable away, same length (measured rule, 4+ syllable keywords)
+    """
+    text = (article.get("title") or "") + " " + (article.get("content") or "")
+    if not text.strip():
+        return "exact"                   # nothing to judge by; keep it
+    plain = text.casefold()
+    folded = fold(text)
+    if _term_hit(keyword, plain, folded, is_keyword=True):
+        return "exact"
+    for term in _aliases_for(keyword):
+        if _term_hit(term, plain, folded):
+            return "alias"
+    kwsq = fold(keyword)
+    if kwsq and _syllable_variant_hit(kwsq, folded):
+        return "variant"
+    return ""
 
 
 def is_repost(article: dict[str, Any], now: datetime, min_age_min: int,
@@ -380,10 +503,7 @@ def is_repost(article: dict[str, Any], now: datetime, min_age_min: int,
 
 
 def keyword_hit(keyword: str, article: dict[str, Any]) -> bool:
-    """True when the listing's own text mentions the keyword (or its latin name)."""
-    text = ((article.get("title") or "") + " " + (article.get("content") or "")).casefold()
-    if not text.strip():
-        return True                      # nothing to judge by; keep it
-    terms = [keyword.casefold()] + [a.casefold() for a in ALIASES.get(keyword, [])]
-    return any(t and t in text for t in terms)
+    """True when the listing's own text mentions the keyword (or a known spelling of it)."""
+    return bool(match_kind(keyword, article))
+
 

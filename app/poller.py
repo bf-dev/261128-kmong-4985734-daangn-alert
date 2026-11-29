@@ -100,6 +100,13 @@ class State:
         self.throttled_until: str | None = None
         self.throttled_cycles: int = 0
         self.throttle_total: int = 0
+        # Coverage counters since boot: listings Daangn surfaced that the keyword filter rejected,
+        # listings a spelling-variant rule accepted (몽클레어 for 몽클레르), cold keyword history
+        # skipped, cold candidates deferred to the next cycle by the per-cycle cap.
+        self.off_keyword: int = 0
+        self.matched_variant: int = 0
+        self.cold_backlog: int = 0
+        self.cold_deferred: int = 0
 
 
 STATE = State()
@@ -296,8 +303,12 @@ def run_cycle() -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     send_blocked = False
     candidates: list[tuple[Any, dict[str, Any]]] = []
-    # A keyword that has never alerted anything only matches listings created after it was added
-    # (or after the state was restored), so a fresh container or a new keyword cannot backfill.
+    # A keyword that has never alerted anything only matches listings created after it was added,
+    # so a fresh container or a new keyword cannot backfill the existing index. This is the whole
+    # cold-start guard: the old extra "first seen within COLD_START_MIN minutes of posting" cap
+    # also lived here, and it silently dropped most of what a new keyword found (Daangn's index
+    # lag plus the rotating query variants put the first sight 5-12 minutes after posting), which
+    # is why 몽클레어/우영미 sent nothing for ~24 minutes on 2026-11-29 while active keywords sent.
     cold_cutoff: dict[int, datetime | None] = {}
     for kw in keywords:
         cutoff = None
@@ -315,22 +326,27 @@ def run_cycle() -> dict[str, Any]:
         for article in res:
             if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN, now):
                 continue
-            if not daangn.keyword_hit(kw["keyword"], article):
+            kind = daangn.match_kind(kw["keyword"], article)
+            if not kind:
                 summary["off_keyword"] = summary.get("off_keyword", 0) + 1
+                STATE.off_keyword = STATE.off_keyword + 1
                 continue
+            if kind != "exact":
+                # Daangn's fuzzy search returned a listing written in another spelling of the
+                # brand (몽클레어 for 몽클레르, BVLGARI for 불가리). Counted so the coverage
+                # measurement can see the filter working, not just the sends.
+                summary["matched_variant"] = summary.get("matched_variant", 0) + 1
+                STATE.matched_variant = STATE.matched_variant + 1
             if db.is_seen(article["id"]):
                 continue
             ok, _reason = daangn.matches(kw["exclude"], kw["regions"], kw["price_min"], kw["price_max"], article)
             if not ok:
                 continue
-            # A keyword that has never sent anything is a cold start: only alert on
-            # listings from the last few minutes, not the whole 30-minute window.
-            if not kw["send_count"]:
-                age = (now - article["created_dt"]).total_seconds() if article.get("created_dt") else 0
-                if age > config.COLD_START_MIN * 60:
-                    continue
             cutoff = cold_cutoff.get(kw["id"])
             if cutoff and article["created_dt"] < cutoff:
+                # Posted before the customer added this keyword: history, not a new listing.
+                summary["cold_backlog"] = summary.get("cold_backlog", 0) + 1
+                STATE.cold_backlog = STATE.cold_backlog + 1
                 continue
             # A bumped (끌올) listing whose original post is old is a repost, not a new listing.
             if config.REPOST_SKIP and daangn.is_repost(article, now, config.REPOST_MIN_AGE_MIN,
@@ -343,7 +359,9 @@ def run_cycle() -> dict[str, Any]:
     # Newest first: when the window holds a backlog, the freshest post wins the send budget.
     candidates.sort(key=lambda c: c[1].get("created_dt") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
 
-    # One listing can match several keywords; the customer gets one card per listing.
+    # One listing can match several keywords, and the same listing is returned by several of a
+    # keyword's queries, so dedupe by article id BEFORE any budget is applied: otherwise three
+    # copies of one listing use up a cold keyword's whole first-cycle allowance.
     seen_ids: set[str] = set()
     unique: list[tuple[Any, dict[str, Any]]] = []
     for kw, article in candidates:
@@ -352,6 +370,25 @@ def run_cycle() -> dict[str, Any]:
         seen_ids.add(article["id"])
         unique.append((kw, article))
     candidates = unique
+
+    # A keyword that has never sent anything is capped to COLD_START_MAX_SENDS per cycle, newest
+    # first, so the first poll after it is added alerts within one cycle but cannot post a wall of
+    # cards. After the first send succeeds send_count > 0 and the cap does not apply again.
+    if config.COLD_WINDOW_ONLY:
+        cold_left = {kw["id"]: config.COLD_START_MAX_SENDS for kw in keywords if not kw["send_count"]}
+        if cold_left:
+            kept = []
+            for kw, article in candidates:
+                left = cold_left.get(kw["id"])
+                if left is None:
+                    kept.append((kw, article))
+                elif left > 0:
+                    cold_left[kw["id"]] = left - 1
+                    kept.append((kw, article))
+                else:
+                    summary["cold_deferred"] = summary.get("cold_deferred", 0) + 1
+                    STATE.cold_deferred = STATE.cold_deferred + 1
+            candidates = kept
 
     # A backlog (more pending listings than one cycle's send budget) builds when the customer's
     # chat is unreachable, during a redeploy or a poll pause. Unseen listings are dropped forever
@@ -562,7 +599,9 @@ def summary_text() -> str:
         f"failed_cycles={STATE.failed_cycles} global_on={db.kv_get('global_on', '1')} "
         f"throttled_until={STATE.throttled_until} throttle_total={STATE.throttle_total} "
         f"rate={throttle.limiter().rate:.2f} proxies={daangn.proxy_count()} "
-        f"proxy_stats={daangn.proxy_stats()}"
+        f"proxy_stats={daangn.proxy_stats()} "
+        f"off_keyword={STATE.off_keyword} matched_variant={STATE.matched_variant} "
+        f"cold_backlog={STATE.cold_backlog} cold_deferred={STATE.cold_deferred}"
     )
 
 
