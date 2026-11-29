@@ -102,7 +102,18 @@ def import_state(data: dict[str, Any], replace: bool = False) -> dict[str, int]:
 
 
 def upload() -> None:
-    """Push the snapshot to the Artifacts API so a fresh container can be rebuilt."""
-    text = json.dumps(export_state(), ensure_ascii=False)
-    artifacts.report("daangn-alert-state", text[:200000], file=str(STATE_FILE) if STATE_FILE.exists() else None,
+    """Push the snapshot already written by save() to the Artifacts API.
+
+    Re-reads the file save() just wrote instead of calling export_state() a second time: building
+    the snapshot twice back to back (each export materialises the newest sightings/seen rows and
+    a multi-MB JSON string) was a needless memory peak in a container with a 384 MiB limit.
+    """
+    try:
+        if STATE_FILE.exists():
+            text = STATE_FILE.read_text(encoding="utf-8")[:200000].replace("\n", " ")
+        else:
+            text = json.dumps(export_state(), ensure_ascii=False)[:200000].replace("\n", " ")
+    except Exception:
+        text = "daangn-alert-state: snapshot unavailable"
+    artifacts.report("daangn-alert-state", text, file=str(STATE_FILE) if STATE_FILE.exists() else None,
                      filename="daangn-alert-state-%s.json" % datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))

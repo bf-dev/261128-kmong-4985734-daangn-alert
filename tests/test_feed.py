@@ -119,6 +119,48 @@ class FeedParseTest(unittest.TestCase):
         self.assertEqual(self.feed.revisit_sec(8), 180)
 
 
+class RevisitCeilingTest(unittest.TestCase):
+    """The cold revisit ceiling must sit inside the alert window.
+
+    A region is only re-swept every revisit interval, so a feed-only listing posted just after
+    its previous sweep is first seen up to one interval later. If the ceiling is at/over
+    ALERT_MAX_AGE_MIN the listing is first seen after the cap and dropped (2026-11-29:
+    FEED_REVISIT_MAX_SEC=2700 with ALERT_MAX_AGE_MIN=30 dropped a 부전제1동 listing). The
+    setting must not silently reopen that gap.
+    """
+
+    def test_default_ceiling_is_inside_the_alert_cap(self):
+        from app import config, feed
+        self.assertLess(config.FEED_REVISIT_MAX_SEC, config.ALERT_MAX_AGE_SEC)
+        safe = config.ALERT_MAX_AGE_SEC - config.FEED_REVISIT_SAFETY_SEC
+        self.assertLessEqual(feed.revisit_sec(0), safe,
+                             "cold revisit can outlast the alert cap minus the safety margin")
+        self.assertIsNone(config.feed_revisit_warning())
+
+    def test_hot_and_warm_tiers_are_not_slowed(self):
+        # The ceiling only bounds the cold tier; the yield-adaptive tiers that keep hot 동 fresh
+        # stay exactly where they were.
+        from app import feed
+        self.assertEqual(feed.revisit_sec(8), 180)
+        self.assertEqual(feed.revisit_sec(3), 360)
+        self.assertEqual(feed.revisit_sec(1), 1200)
+
+    def test_misconfigured_ceiling_is_clamped_and_reported(self):
+        from app import config, feed
+        orig = config.FEED_REVISIT_MAX_SEC
+        try:
+            config.FEED_REVISIT_MAX_SEC = config.ALERT_MAX_AGE_SEC + 900   # the old 2700 case
+            ceiling = config.feed_revisit_ceiling()
+            self.assertLess(ceiling, config.ALERT_MAX_AGE_SEC,
+                            "ceiling must stay under the alert cap")
+            self.assertEqual(feed.revisit_sec(0), ceiling,
+                             "a bad FEED_REVISIT_MAX_SEC must be clamped, not honoured")
+            self.assertIsNotNone(config.feed_revisit_warning(),
+                                 "a revisit ceiling past the alert cap must be reported")
+        finally:
+            config.FEED_REVISIT_MAX_SEC = orig
+
+
 class FeedCycleTest(unittest.TestCase):
     """A cycle with no search hit at all still alerts when the feed carries the listing."""
 
@@ -201,6 +243,36 @@ class FeedCycleTest(unittest.TestCase):
             "detected_at": datetime.now(timezone.utc), "message_id": 1}
         self.poller.run_cycle()
         self.assertNotIn("/kr/buy-sell/feed-old/", sent)
+
+    def test_feed_duplicate_across_regions_alerted_once(self):
+        # Streaming filters each region as it arrives; an article that shows up in two regions'
+        # feeds must still be kept (and alerted) exactly once.
+        self.daangn.fetch_articles = lambda query, timeout=None: []
+        now = datetime.now(timezone.utc)
+        created = (now - timedelta(minutes=2)).isoformat(timespec="seconds")
+        shared = {"id": "/kr/buy-sell/feed-dup-x/", "url": "", "title": "루이비통 스피디25",
+                  "content": "", "price": 100000, "status": "Ongoing", "region": "송천동",
+                  "created_at": created, "created_dt": now - timedelta(minutes=2),
+                  "thumbnail": "", "boosted_at": None}
+        junk = {"id": "/kr/buy-sell/feed-junk-x/", "url": "", "title": "나이키 운동화",
+                "content": "", "price": 1, "status": "Ongoing", "region": "송천동",
+                "created_at": created, "created_dt": now - timedelta(minutes=2),
+                "thumbnail": "", "boosted_at": None}
+        self.feed.fetch_region = lambda region, timeout=None: (
+            [dict(shared), dict(junk)] if region["id"] == 1 else [dict(shared)])
+        self.feed._regions = [{"id": 1, "name": "송천동", "gu": "강북구"},
+                              {"id": 2, "name": "미아동", "gu": "강북구"}]
+        self.config.FEED_ENABLED = True
+        self.config.FEED_REGIONS_PER_CYCLE = 2
+        kid = self.db.add_keyword("루이비통", "", "", None, None)
+        self.db.execute("UPDATE keywords SET send_count=5 WHERE id=?", (kid,))
+        sent = []
+        self.poller.telegram.send_alert = lambda a, k, **kw: sent.append(a["id"]) or {
+            "detected_at": datetime.now(timezone.utc), "message_id": 1}
+        summary = self.poller.run_cycle()
+        self.assertEqual(sent.count("/kr/buy-sell/feed-dup-x/"), 1,
+                         "a listing seen in two region feeds was alerted more than once")
+        self.assertEqual(summary.get("feed_matched"), 1)
 
 
 if __name__ == "__main__":

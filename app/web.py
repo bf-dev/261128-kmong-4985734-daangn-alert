@@ -418,6 +418,13 @@ def healthz():
             # and that named one of the customer's keywords.
             "feedEnabled": config.FEED_ENABLED,
             "feedRegionsPerCycle": config.FEED_REGIONS_PER_CYCLE,
+            # The cold revisit ceiling must sit inside the alert window or a feed-only listing in
+            # a cold 동 can be first seen after ALERT_MAX_AGE_MIN and dropped. `feedRevisitMaxSec`
+            # is the configured value; `feedRevisitCeilingSec` is the enforced clamp (cap minus
+            # safety margin). A misconfigured value surfaces in `configWarnings` below.
+            "feedRevisitMaxSec": config.FEED_REVISIT_MAX_SEC,
+            "feedRevisitCeilingSec": config.feed_revisit_ceiling(),
+            "feedRevisitSafetySec": config.FEED_REVISIT_SAFETY_SEC,
             "feedRegionTotal": st.feed_regions_total,
             "feedCursor": st.feed_cursor,
             "feedLastRegion": st.feed_last_region,
@@ -427,6 +434,9 @@ def healthz():
             "feedFresh": st.feed_fresh,
             "feedMatched": st.feed_matched,
         },
+        # Configuration that is safe today only because it is clamped, not because it was set
+        # right. Shown so it cannot go unnoticed.
+        "configWarnings": [w for w in (config.feed_revisit_warning(),) if w],
     }
     return jsonify(body), (503 if stalled else 200)
 

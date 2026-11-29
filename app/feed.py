@@ -126,14 +126,22 @@ def fetch_region(region: dict[str, Any], timeout: int | None = None) -> list[dic
 
 
 def revisit_sec(hits: int) -> int:
-    """How long until a region whose last feed carried `hits` brand listings is swept again."""
+    """How long until a region whose last feed carried `hits` brand listings is swept again.
+
+    Every tier is clamped to config.feed_revisit_ceiling() (the alert cap minus a safety
+    margin): a region swept at or past the cap can be holding a listing that was posted after
+    its previous sweep and is now too old to alert, so the cold ceiling in particular must stay
+    inside ALERT_MAX_AGE_MIN. Hot regions are unaffected (180 s is far below the ceiling).
+    """
     if hits >= 8:
-        return config.FEED_REVISIT_MIN_SEC
-    if hits >= 3:
-        return max(config.FEED_REVISIT_MIN_SEC * 2, 360)
-    if hits >= 1:
-        return 1200
-    return config.FEED_REVISIT_MAX_SEC
+        tier = config.FEED_REVISIT_MIN_SEC
+    elif hits >= 3:
+        tier = max(config.FEED_REVISIT_MIN_SEC * 2, 360)
+    elif hits >= 1:
+        tier = 1200
+    else:
+        tier = config.FEED_REVISIT_MAX_SEC
+    return min(tier, config.feed_revisit_ceiling())
 
 
 def pick_due(stats: dict[str, dict], count: int, now_ts: float) -> list[dict[str, Any]]:

@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.9.1")
+APP_VERSION = os.environ.get("APP_VERSION", "1.9.2")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -74,7 +74,14 @@ FEED_REGIONS_PER_CYCLE = _int("FEED_REGIONS_PER_CYCLE", 70)
 # a 2 req/s budget is a 45-minute round robin (too slow for the 30-minute alert window), so the
 # queue spends its requests where listings actually appear and the cold ceiling bounds the rest.
 FEED_REVISIT_MIN_SEC = _int("FEED_REVISIT_MIN_SEC", 180)
-FEED_REVISIT_MAX_SEC = _int("FEED_REVISIT_MAX_SEC", 2700)
+# Cold-region ceiling. It must stay inside the alert window: a region is only re-swept every
+# revisit interval, so a feed-only listing posted just after its previous sweep is first seen up
+# to one interval later, and `ALERT_MAX_AGE_MIN` drops anything older than the cap. 2026-11-29
+# this was 2700 s while ALERT_MAX_AGE_MIN was 30 min (1800 s): 부전제1동 was swept 17:21:13Z
+# then 18:06:04Z for an article created 17:26:13Z, first seen after the cap and dropped. The
+# effective value is clamped by feed_revisit_ceiling() below, so a larger setting cannot
+# silently reopen that gap (it is reported through /healthz and the boot log instead).
+FEED_REVISIT_MAX_SEC = _int("FEED_REVISIT_MAX_SEC", 1560)
 # The region feed is served by /kr/search/buy-sell/ directly. /kr/buy-sell/ only 301s there,
 # and that redirect hop is a separate CloudFront behaviour with its own WAF rule: on 2026-11-29
 # external-2 and external-8 (SMILESERV) got a 0-byte 429 on /kr/buy-sell/ while the very same
@@ -84,7 +91,7 @@ FEED_REGION_FILE = os.environ.get(
     "FEED_REGION_FILE", str(PROJECT_DIR / "app" / "data" / "regions.json"))
 # Sightings carried in the state snapshot. The table holds every listing the bot ever saw
 # (~40k rows after a day of nationwide feed polling), so the snapshot keeps the newest slice.
-SIGHTING_EXPORT_LIMIT = _int("SIGHTING_EXPORT_LIMIT", 8000)
+SIGHTING_EXPORT_LIMIT = _int("SIGHTING_EXPORT_LIMIT", 4000)
 
 # Throttle control (app/throttle.py). Daangn rate-limits a single egress above a sustained
 # rate between ~1.4 req/s (clean for hours) and ~6 req/s (429 on every request within 4 min).
@@ -104,6 +111,31 @@ PROXIES = [p.strip() for p in os.environ.get("PROXIES", "").split(",") if p.stri
 EGRESS_COOLDOWN_SEC = _int("EGRESS_COOLDOWN_SEC", 120)
 ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings older than this
 SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)
+ALERT_MAX_AGE_SEC = ALERT_MAX_AGE_MIN * 60
+
+# Margin kept between a region's revisit ceiling and the alert cap. The feed sweep is the only
+# source for a listing the keyword search never ranks, so a cold region must be re-swept inside
+# the window with room for a cycle or two of jitter.
+FEED_REVISIT_SAFETY_SEC = _int("FEED_REVISIT_SAFETY_SEC", 240)
+
+
+def feed_revisit_ceiling() -> int:
+    """Largest revisit interval that still leaves FEED_REVISIT_SAFETY_SEC before the alert cap."""
+    return max(FEED_REVISIT_MIN_SEC, ALERT_MAX_AGE_SEC - FEED_REVISIT_SAFETY_SEC)
+
+
+def feed_revisit_warning() -> str | None:
+    """A message when the configured ceiling would let a cold region wait past the alert cap.
+
+    The clamp in `feed.revisit_sec` already keeps behaviour safe; this is what makes the
+    misconfiguration visible (boot log + /healthz) instead of silent.
+    """
+    ceiling = feed_revisit_ceiling()
+    if FEED_REVISIT_MAX_SEC > ceiling:
+        return (f"FEED_REVISIT_MAX_SEC={FEED_REVISIT_MAX_SEC}s exceeds the safe ceiling {ceiling}s "
+                f"(ALERT_MAX_AGE_MIN={ALERT_MAX_AGE_MIN} min, safety {FEED_REVISIT_SAFETY_SEC}s); "
+                f"clamped so a cold region is still re-swept inside the alert window")
+    return None
 
 # Alerting guards
 MAX_SENDS_PER_CYCLE = _int("MAX_SENDS_PER_CYCLE", 15)

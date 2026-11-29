@@ -207,6 +207,29 @@ def touch_progress() -> None:
     STATE.last_cycle_epoch = time.time()
 
 
+def release_memory() -> None:
+    """Hand freed heap back to the OS after a cycle.
+
+    glibc keeps freed memory inside its malloc arenas and Python keeps freed pymalloc arenas, so
+    a multi-threaded worker's RSS tracks the largest batch it ever held rather than its live
+    working set. With a 384 MiB cgroup limit and a fresh process that needs only ~50 MB, the
+    high-water mark was what reached the limit (measured RssAnon 285 MB). gc + malloc_trim
+    returns the unused pages between cycles; called when the fetch pool is idle, so it does not
+    contend with a request. `MALLOC_ARENA_MAX` (Dockerfile) bounds how many arenas can hold free
+    memory in the first place.
+    """
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 # --- one cycle -----------------------------------------------------------
 
 def run_cycle() -> dict[str, Any]:
@@ -285,10 +308,19 @@ def run_cycle() -> dict[str, Any]:
     merged: dict[int, list[dict[str, Any]]] = {kw["id"]: [] for kw in keywords}
     via: dict[int, dict[str, str]] = {kw["id"]: {} for kw in keywords}
     errors: dict[int, Exception] = {}
-    feed_rows: list[tuple[Any, dict[str, Any]]] = []   # (region id, listing)
+    # Feed listings are processed and filtered as each region's page arrives; only the brand
+    # matches are kept. Holding the whole batch (100 regions * ~270 listings = ~25,000 dicts,
+    # ~60 MB) until the send phase is what pushed the worker against its 384 MiB cgroup limit
+    # (2026-11-29, measured). Streaming keeps only the ~handful of matches and frees each page.
+    feed_now = datetime.now(timezone.utc)
+    feed_kept: list[dict[str, Any]] = []
+    feed_kept_ids: set[str] = set()
     region_hits: dict[Any, int] = {}
-    feed_seen_ids: set[str] = set()
-    for (kind, obj, query), fut in zip(jobs, futures):
+    feed_items = 0
+    feed_fresh = 0
+    feed_matched = 0
+    for i, (kind, obj, query) in enumerate(jobs):
+        fut = futures[i]
         touch_progress()      # each returned result is progress; a slow fetch phase is not a stall
         try:
             rows = fut.result(timeout=config.FETCH_TIMEOUT + 20)
@@ -300,14 +332,28 @@ def run_cycle() -> dict[str, Any]:
                 merged[kw["id"]].extend(rows)
             else:
                 region = obj
+                rid = region.get("id")
                 STATE.feed_regions += 1
                 STATE.feed_items += len(rows)
                 STATE.feed_last_region = f'{region.get("gu") or region.get("name")}/{region.get("name")}'
                 for article in rows:
                     aid = article.get("id")
-                    if aid and aid not in feed_seen_ids:
-                        feed_seen_ids.add(aid)
-                        feed_rows.append((region.get("id"), article))
+                    if not aid:
+                        continue
+                    feed_items += 1
+                    if aid in feed_kept_ids:
+                        continue      # already kept from another region's feed
+                    # Only listings inside ALERT_MAX_AGE_MIN can ever be alerted, and only the
+                    # brand matches can produce an alert or a lag measurement; recording every
+                    # nationwide listing in sightings would bloat the DB and the snapshot.
+                    if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN, feed_now):
+                        continue
+                    feed_fresh += 1
+                    if any(daangn.match_kind(kw["keyword"], article) for kw in keywords):
+                        feed_kept_ids.add(aid)
+                        feed_kept.append(article)
+                        region_hits[rid] = region_hits.get(rid, 0) + 1
+                        feed_matched += 1
         except daangn.ThrottledError as exc:
             # Rate limited, not a site change. Counted separately so a throttle burst never
             # becomes `all N search requests failed`.
@@ -332,34 +378,21 @@ def run_cycle() -> dict[str, Any]:
             else:
                 STATE.feed_errors += 1
                 summary["feed_errors"] = summary.get("feed_errors", 0) + 1
+        finally:
+            futures[i] = None     # release this result list now, before the (possibly long) send phase
 
-    # Feed listings are candidates for every keyword: the sweep is keyword-independent, the
-    # 1.8.0 matcher decides per keyword whether a listing names the customer's brand.
-    #
-    # Two filters keep this affordable and keep the database small:
-    #   * only listings inside ALERT_MAX_AGE_MIN (nothing older can ever be alerted), and
-    #   * only listings that name at least one of the customer's keywords. Nationwide the feed
-    #     carries ~2k fresh listings per full sweep (~100k/day); recording every one in sightings
-    #     would grow the table to hundreds of thousands of rows a week and bloat the state
-    #     snapshot, while only the brand matches can produce an alert or a lag measurement.
-    if feed_rows:
-        now_feed = datetime.now(timezone.utc)
-        fresh_pairs = [(rid, a) for rid, a in feed_rows
-                       if daangn.fresh(a, config.ALERT_MAX_AGE_MIN, now_feed)]
-        summary["feed_items"] = len(feed_rows)
-        summary["feed_fresh"] = len(fresh_pairs)
-        STATE.feed_fresh += len(fresh_pairs)
-        kept: list[dict[str, Any]] = []
-        for rid, article in fresh_pairs:
-            if any(daangn.match_kind(kw["keyword"], article) for kw in keywords):
-                kept.append(article)
-                region_hits[rid] = region_hits.get(rid, 0) + 1
-        STATE.feed_matched += len(kept)
-        summary["feed_matched"] = len(kept)
+    # The kept feed matches are candidates for every keyword: the sweep is keyword-independent,
+    # the 1.8.0 matcher already decided above which keywords a listing names.
+    if feed_items:
+        summary["feed_items"] = feed_items
+        summary["feed_fresh"] = feed_fresh
+        summary["feed_matched"] = feed_matched
+        STATE.feed_fresh += feed_fresh
+        STATE.feed_matched += feed_matched
         for kw in keywords:
-            merged[kw["id"]].extend(kept)
+            merged[kw["id"]].extend(feed_kept)
             seen_here = via[kw["id"]]
-            for article in kept:
+            for article in feed_kept:
                 seen_here.setdefault(article.get("id"), "feed")
     results: list[tuple[Any, list[dict[str, Any]] | Exception]] = []
     for kw in keywords:
@@ -749,12 +782,20 @@ def run_forever() -> None:
             except Exception:
                 pass
             last_summary = now
+        # Return freed heap to the OS now that the fetch pool is idle, so RSS sits at the live
+        # working set instead of the high-water mark of the largest batch ever held.
+        release_memory()
         delay = config.POLL_INTERVAL + random.uniform(-3, 4)
         _stop.wait(max(5, delay))
 
 
 def start_background() -> None:
     artifacts.start()
+    warn = config.feed_revisit_warning()
+    if warn:
+        # A revisit ceiling past the alert cap silently drops cold-동 listings; say it loudly at
+        # boot (and /healthz exposes it) instead of letting it hide.
+        print(f"config warning: {warn}", flush=True)
     try:
         me = telegram.get_me()
         STATE.bot_username = me.get("username")
@@ -763,7 +804,8 @@ def start_background() -> None:
     except Exception as exc:
         STATE.telegram_ok = False
         STATE.telegram_error = f"getMe: {exc}"
-    artifacts.report("daangn-alert-log", "boot\n" + summary_text())
+    artifacts.report("daangn-alert-log", "boot\n" + summary_text()
+                     + (f"\nconfig_warning: {warn}" if warn else ""))
     threading.Thread(target=monitor_stalls, name="stall-monitor", daemon=True).start()
     threading.Thread(target=run_forever, name="poller", daemon=True).start()
 
