@@ -817,3 +817,60 @@ exactly as the customer set it. It rejects 립글로우/세럼/파우치/쿠션 
 articles created in the window, sent, sent within 180s, lag median/p90, seen-without-send,
 never-sent + examples). `/healthz` gained a `coverage` block (matchedVariants, offKeyword,
 coldBacklogSkipped, coldDeferred) counted since boot.
+
+### 1.8.0 deployment and live measurement (2026-11-29)
+
+Deployed through `scripts/safe-deploy.sh`: commit `194dace` (the fix is `c0e8952`), Coolify
+deployment **5k6phnwdwt56ukptuqcwoeci** finished 12:21:42Z, container `running:healthy`,
+`/healthz` 200 `version 1.8.0`. State carried by the export/import: **16 keywords, 3140 seen, 1000
+alerts**. The 16 keyword rows in the new container are field-for-field identical to the pre-deploy
+snapshot (keyword, exclude, regions, price_min, price_max, active, created_at, send_count); the
+customer's 디올 `price_min=55555` is preserved. `TELEGRAM_CHAT_ID` (-1005724008405, supergroup
+"키알2" per getChat), `OPS_TELEGRAM_CHAT_ID` (1122174433), `ALERT_MAX_AGE_MIN` (30), `REPOST_SKIP`
+(1), `REPOST_MIN_AGE_MIN` (10) are unchanged.
+
+Window definition = the audit's: distinct articles **created** at/after the cutover that appeared
+in any active keyword's search window (`sightings`), classified by what happened to them. Measured
+at 13:16Z, i.e. every article in the window was at least 31 minutes old and can no longer be sent.
+
+| 20-min window 12:24:00-12:44:00Z | before (11:33:00-12:04Z, 1.7.2, as of 12:04) | after (1.8.0, settled) |
+|---|---|---|
+| brand-new articles | 89 | 84 |
+| sent | 80 (89.9%) | 68 (81.0%) |
+| never sent | 9 | 16 |
+| ...디올 price floor 55,555 | 6 | 10 |
+| ...correct noise rejection | 2 | 3 |
+| ...first sight after the 30-min window | 0 | 3 |
+| ...keyword spelling/cold-start | 1 (몽클레르 vs 몽클레어) | **0** |
+| alertable set (all minus price/noise) | 81 | 71 |
+| coverage of the alertable set | 80/81 | **68/71 (95.8%)** |
+
+The raw miss share is higher after only because 디올 posted ten sub-55,555 cosmetics in the after
+window (ten of the sixteen) and the customer's own price floor rejects them. The class this build
+fixes - a brand written in its other Hangul spelling or with different spacing - is **0 after, 1
+before**, and the direct filter measurement on 6,338 live results says +249 recovered / 0 noise.
+The 3 remaining misses are listings Daangn first surfaces more than 30 minutes after posting
+(first-sight lag 1809-2626s); `ALERT_MAX_AGE_MIN` stays 30.
+
+Latency and delivery (same two windows):
+
+| | before 1.7.2 (162 sends) | after 1.8.0 (193 sends, steady subset 154) |
+|---|---|---|
+| alert latency median | 323s | 236s (270s whole window) |
+| p90 | 910s | 620s (656s) |
+| share under 180s | 23.5% | **39.0%** (34.2%) |
+| discovery lag median / p90 (first sight) | - | 244s / 622s |
+| duplicate sends | 0 | **0** |
+
+Recovered examples (title / keyword / latency): "몽클레어 카라코룸 유광패딩" / 몽클레르 / 170s;
+"(10Y) 몽클레어 키즈 패딩 자켓" / 몽클레르 / 159s; "몽클레어 여성 아젤리아 바람막이 자켓" /
+몽클레르 / 56s; "스톤 아일랜드 21FW 블랙 패딩 크링클랩스 다운 자켓" / 스톤아일랜드 / 62s. In the
+first 20 minutes 13 sends were of that class (`matchedVariants` counter 308 by 13:14Z).
+
+`/healthz` at 13:18Z: ok true, 55 cycles, 16 keywords, 193 alerts, 3600 requests ok / 0 throttled,
+`lastError` null, one Telegram 429 retried (`rateLimited 1`), no error rows. Artifacts: 1.8.0 boot
+log 12:21:46Z, state 12:21:47Z, periodic log + state 12:51:50Z. Title-only noise check of the 193
+sends: 2 matched through the body instead of the title; one is a real Moncler "아보체" jacket whose
+body names 몽클레어, the other is an Arc'teryx hoodie whose body says "등산복계 에르메스" - a
+pre-existing content-match false positive (the old filter looked at content too), 1 in 193, not
+introduced by this build.
