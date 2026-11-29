@@ -622,3 +622,32 @@ not pressed 시작 on `https://t.me/neoworks_test_260930_bot`. `getMe` is the bo
 TELEGRAM_CHAT_ID and do not "fix" the chat-not-found error: it disappears when they press 시작.
 The watchdog posts a `telegram_failing` incident to the ops chat every 30 minutes while this
 lasts (newest 10:29:55Z), which is expected.
+
+## 1.7.1 (2026-11-29) admin lockout fix, DB-backed login attempts
+
+The customer could not log into the settings page (「아이디나 비번 틀리다고 나와요!」, order 7764719).
+
+- Reproduced from outside the container: `POST /login` `admin` + the password handed over at 10:42Z
+  returned **200 with 「아이디 또는 비밀번호가 맞지 않습니다.」** (not the lockout text).
+- **Not a state-import revert.** The container's PID 1 started 2026-11-29T09:54:33Z (the 1.7.0
+  deploy) and did not restart after the 10:42Z reset, so the kv row written then was still live.
+  `check_password_hash` returned False for that password against BOTH the kv hash and the env hash:
+  the hash stored at 10:42Z was never the hash of the password the customer received.
+- The env hash in the running process is the one from the 09:54Z container start: `nw-deploy env
+  --runtime-only` patches the stored env but does not restart, so a later `docker exec` shows the
+  old value. A *new* container gets the current stored env.
+- **Login throttling was invisible and unclearable**: `app/web.py` kept failures in a module dict
+  (8 per IP per 10 min), unreadable from outside the process and cleared only by a restart.
+  Now in the DB: table `login_attempts(ip, ts)`; check with `cli lock-status`,
+  clear with `cli unlock-login [--ip ADDR]`; a successful login clears that address's rows, and
+  every failure logs `login failed ip=... attempts=n/8` in the app log.
+- **Reset path is now one command**: `python -m app.cli set-password --hash '<werkzeug hash>'`.
+  It writes kv `admin_password_hash` and calls `state.save()`, so the snapshot (and therefore the
+  next redeploy's state import) carries the hash. Generate the hash on main, never send the
+  password into the container.
+- Both stores were set to the same hash this time: the kv row AND the Coolify env
+  `ADMIN_PASSWORD_HASH`. The app prefers kv; the env is the fallback if a state import ever fails,
+  so a redeploy can no longer lock the customer out. `tests/test_web_state.py` asserts the state
+  export/import round trip keeps `admin_password_hash`, the lockout threshold and the clear-on-success,
+  and that the username is exactly `admin` (case-sensitive).
+- 61 tests. Version 1.7.1.

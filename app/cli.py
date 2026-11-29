@@ -283,6 +283,61 @@ def cmd_set_chat(a):
     print("chat id set")
 
 
+# --- admin account -------------------------------------------------------
+
+_HASH_PREFIXES = ("pbkdf2:", "scrypt:")
+
+
+def cmd_set_password(a):
+    """Write the admin password hash the way the in-app change does: kv + state snapshot.
+
+    The password itself never enters the container: generate it on the operator host, hash it
+    there and pass only the hash. `state.save()` is what carries it across a redeploy (the
+    state export includes kv), so this is the only supported reset path.
+    """
+    from werkzeug.security import check_password_hash  # noqa: F401  (kept for the format check)
+
+    new = a.hash.strip()
+    if not new.startswith(_HASH_PREFIXES):
+        print(json.dumps({"ok": False, "error": "not a werkzeug password hash"}))
+        return 1
+    old = db.kv_get("admin_password_hash")
+    db.kv_set("admin_password_hash", new)
+    state.save()
+    stored = db.kv_get("admin_password_hash")
+    snapshot = state.STATE_FILE.exists() and new in state.STATE_FILE.read_text(encoding="utf-8")
+    out = {
+        "ok": stored == new and bool(snapshot),
+        "kv_updated": stored == new,
+        "state_snapshot_has_hash": bool(snapshot),
+        "changed": old != new,
+        "had_previous": bool(old),
+        "hash": new[:28] + "...",
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    return 0 if out["ok"] else 1
+
+
+def cmd_unlock_login(a):
+    """Clear recorded failed logins so a locked-out address can try again immediately."""
+    before = db.login_attempt_rows(10 ** 9)
+    cleared = db.clear_login_failures(a.ip or None)
+    after = db.login_attempt_rows(10 ** 9)
+    print(json.dumps({"cleared": cleared, "before": [dict(r) for r in before],
+                      "after": [dict(r) for r in after]}, ensure_ascii=False, default=str))
+    return 0
+
+
+def cmd_lock_status(a):
+    print(json.dumps({
+        "window_sec": a.window,
+        "attempts": [dict(r) for r in db.login_attempt_rows(a.window)],
+        "password_source": "kv" if db.kv_get("admin_password_hash") else "env",
+        "admin_user": config.ADMIN_USER,
+    }, ensure_ascii=False, default=str))
+    return 0
+
+
 # --- rate-limit probes ---------------------------------------------------
 
 def _probe_queries():
@@ -456,6 +511,15 @@ def main(argv=None):
     c = sub.add_parser("set-chat")
     c.add_argument("chat_id")
     c.set_defaults(fn=cmd_set_chat)
+    c = sub.add_parser("set-password")
+    c.add_argument("--hash", required=True, help="werkzeug password hash (no spaces)")
+    c.set_defaults(fn=cmd_set_password)
+    c = sub.add_parser("unlock-login")
+    c.add_argument("--ip", default="", help="only this address; default clears every address")
+    c.set_defaults(fn=cmd_unlock_login)
+    c = sub.add_parser("lock-status")
+    c.add_argument("--window", type=int, default=600)
+    c.set_defaults(fn=cmd_lock_status)
     sub.add_parser("throttle-info").set_defaults(fn=cmd_throttle_info)
     c = sub.add_parser("proxy-probe")
     c.add_argument("--count", type=int, default=3)

@@ -81,6 +81,55 @@ class StateImportTests(unittest.TestCase):
         finally:
             self.web.config.STATE_IMPORT_TOKEN = "test-token"
 
+    def test_state_import_keeps_admin_password_hash(self):
+        """The customer's password must survive a redeploy: export carries kv, import restores it."""
+        from app import db, state
+        from werkzeug.security import check_password_hash, generate_password_hash
+        h = generate_password_hash("phone-easy-1", method="pbkdf2:sha256:260000")
+        db.kv_set("admin_password_hash", h)
+        snapshot = state.export_state()
+        self.assertEqual((snapshot.get("kv") or {}).get("admin_password_hash"), h)
+        db.kv_del("admin_password_hash")
+        state.import_state(snapshot)
+        restored = db.kv_get("admin_password_hash")
+        self.assertEqual(restored, h)
+        self.assertTrue(check_password_hash(restored, "phone-easy-1"))
+
+    def test_lockout_after_failures_and_clear_on_success(self):
+        from app import db, web
+        from werkzeug.security import generate_password_hash
+        h = generate_password_hash("right-one-9", method="pbkdf2:sha256:260000")
+        db.kv_set("admin_password_hash", h)
+        db.clear_login_failures()
+        ip = "203.0.113.9"
+        for _ in range(web._LOCKOUT_MAX_FAILURES):
+            db.note_login_failure(ip)
+        r = self.client.post("/login", data={"username": "admin", "password": "wrong"},
+                             headers={"X-Client-IP": ip})
+        self.assertIn("너무 많습니다", r.get_data(as_text=True))
+        # Right password is refused while the address is locked, so ops must clear it.
+        r = self.client.post("/login", data={"username": "admin", "password": "right-one-9"},
+                             headers={"X-Client-IP": ip})
+        self.assertIn("너무 많습니다", r.get_data(as_text=True))
+        self.assertEqual(db.clear_login_failures(ip), web._LOCKOUT_MAX_FAILURES)
+        r = self.client.post("/login", data={"username": "admin", "password": "right-one-9"},
+                             headers={"X-Client-IP": ip})
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(db.login_failures(ip), 0)
+
+    def test_login_is_case_sensitive_and_uses_kv_over_env(self):
+        from app import db
+        from werkzeug.security import generate_password_hash
+        h = generate_password_hash("kv-wins-3", method="pbkdf2:sha256:260000")
+        db.kv_set("admin_password_hash", h)
+        db.clear_login_failures()
+        r = self.client.post("/login", data={"username": "Admin", "password": "kv-wins-3"},
+                             headers={"X-Client-IP": "198.51.100.4"})
+        self.assertEqual(r.status_code, 200)  # exact lowercase `admin` only
+        r = self.client.post("/login", data={"username": "admin", "password": "kv-wins-3"},
+                             headers={"X-Client-IP": "198.51.100.4"})
+        self.assertEqual(r.status_code, 302)
+
 
 if __name__ == "__main__":
     unittest.main()

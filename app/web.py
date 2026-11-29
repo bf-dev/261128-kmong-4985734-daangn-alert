@@ -30,20 +30,17 @@ PRICE_PRESETS = [
 ]
 
 
-_failures: dict[str, list[float]] = {}
+_LOCKOUT_MAX_FAILURES = 8
+_LOCKOUT_WINDOW_SEC = 600
+
+
+def _client_ip() -> str:
+    return (request.headers.get("X-Client-IP") or request.headers.get("CF-Connecting-IP")
+            or request.remote_addr or "?")
 
 
 def _too_many_failures(ip: str) -> bool:
-    import time as _t
-    now = _t.time()
-    hits = [t for t in _failures.get(ip, []) if now - t < 600]
-    _failures[ip] = hits
-    return len(hits) >= 8
-
-
-def _note_failure(ip: str) -> None:
-    import time as _t
-    _failures.setdefault(ip, []).append(_t.time())
+    return db.login_failures(ip, _LOCKOUT_WINDOW_SEC) >= _LOCKOUT_MAX_FAILURES
 
 
 def _password_hash() -> str:
@@ -87,14 +84,16 @@ def inject():
 def login():
     error = None
     if request.method == "POST":
-        ip = (request.headers.get("X-Client-IP") or request.headers.get("CF-Connecting-IP")
-              or request.remote_addr or "?")
+        ip = _client_ip()
         if _too_many_failures(ip):
             return render_template("login.html", error="로그인 시도가 너무 많습니다. 10분 뒤에 다시 시도해주세요.")
         user = request.form.get("username", "").strip()
         pw = request.form.get("password", "")
         stored = _password_hash()
         if stored and user == config.ADMIN_USER and check_password_hash(stored, pw):
+            # A good login clears that address's failures, so a few typos do not leave it one
+            # attempt away from the 10-minute lockout.
+            db.clear_login_failures(ip)
             session.permanent = True
             session["user"] = user
             session["csrf"] = secrets.token_urlsafe(24)
@@ -102,7 +101,9 @@ def login():
             if not nxt.startswith("/"):
                 nxt = url_for("index")
             return redirect(nxt)
-        _note_failure(ip)
+        n = db.note_login_failure(ip)
+        app.logger.warning("login failed ip=%s user=%r attempts=%d/%d", ip, user, n,
+                           _LOCKOUT_MAX_FAILURES)
         error = "아이디 또는 비밀번호가 맞지 않습니다."
     return render_template("login.html", error=error)
 

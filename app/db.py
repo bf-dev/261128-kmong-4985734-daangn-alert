@@ -76,6 +76,11 @@ CREATE TABLE IF NOT EXISTS sightings (
     boosted_at    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sightings_seen ON sightings(first_seen_at);
+CREATE TABLE IF NOT EXISTS login_attempts (
+    ip  TEXT NOT NULL,
+    ts  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_login_attempts ON login_attempts(ip, ts);
 """
 
 
@@ -373,6 +378,36 @@ def kv_set(key: str, value: str) -> None:
 
 def kv_del(key: str) -> None:
     execute("DELETE FROM kv WHERE key=?", (key,))
+
+
+# --- admin login throttling ----------------------------------------------
+# Kept in the database, not in process memory: the previous in-memory dict could not be read or
+# cleared from outside the gunicorn process, so an operator could not tell whether the customer
+# was locked out, and only a container restart cleared it.
+
+def login_failures(ip: str, window_sec: int = 600) -> int:
+    cutoff = iso(utcnow() - timedelta(seconds=window_sec))
+    return int(row("SELECT COUNT(*) AS n FROM login_attempts WHERE ip=? AND ts>=?",
+                   (ip, cutoff))["n"])
+
+
+def note_login_failure(ip: str) -> int:
+    execute("INSERT INTO login_attempts(ip, ts) VALUES(?,?)", (ip, iso()))
+    # A prune on write keeps the table small without a separate job.
+    execute("DELETE FROM login_attempts WHERE ts<?", (iso(utcnow() - timedelta(days=1)),))
+    return login_failures(ip)
+
+
+def clear_login_failures(ip: str | None = None) -> int:
+    if ip is None:
+        return execute("DELETE FROM login_attempts")
+    return execute("DELETE FROM login_attempts WHERE ip=?", (ip,))
+
+
+def login_attempt_rows(window_sec: int = 600) -> list[sqlite3.Row]:
+    cutoff = iso(utcnow() - timedelta(seconds=window_sec))
+    return rows("SELECT ip, COUNT(*) AS n, MAX(ts) AS last_ts FROM login_attempts"
+                " WHERE ts>=? GROUP BY ip ORDER BY n DESC", (cutoff,))
 
 
 # --- incidents -----------------------------------------------------------
