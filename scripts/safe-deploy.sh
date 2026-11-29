@@ -38,11 +38,22 @@ S exec "$APP" python -m app.cli db-info 2>/dev/null | head -c 200 || echo "(no l
 echo
 
 say "1/6 export state"
-if S exec "$APP" python -m app.cli state-export > "$STATE" 2>/dev/null && grep -q '"keywords"' "$STATE"; then
+if S exec "$APP" python -m app.cli state-export > "$STATE" 2>/dev/null && grep -q '"keywords"' "$STATE" \
+   && python3 -c "import json,sys;d=json.load(open('$STATE'));sys.exit(0 if d['keywords'] else 1)" 2>/dev/null; then
   echo "state: $STATE ($(stat -c%s "$STATE") bytes, $(python3 -c "import json;print(len(json.load(open('$STATE'))['keywords']))") keywords)"
 else
-  echo "no live state (first deploy?)"
-  STATE=
+  # A large snapshot (the export carries the newest sightings) can come back empty or truncated
+  # through the server gate: that is exactly how 1.9.1 first deployed with an empty DB and sent
+  # nothing for six minutes on 2026-11-29. The uploader keeps every snapshot it uploaded, so fall
+  # back to the newest one on disk instead of deploying without state.
+  echo "live export failed or was empty; falling back to the newest uploaded snapshot"
+  STATE=$(ls -t "$HOME"/neoworks/apps/gateway/artifacts/private/*/*-daangn-alert-state-*.json 2>/dev/null | head -1 || true)
+  if [ -n "${STATE:-}" ] && python3 -c "import json,sys;d=json.load(open('$STATE'));sys.exit(0 if d['keywords'] else 1)" 2>/dev/null; then
+    echo "state: $STATE ($(stat -c%s "$STATE") bytes, $(python3 -c "import json;print(len(json.load(open('$STATE'))['keywords']))") keywords)"
+  else
+    echo "no live state (first deploy?)"
+    STATE=
+  fi
 fi
 
 say "2/6 push main (Coolify builds origin/main)"
@@ -79,10 +90,19 @@ done
 curl -fsS --max-time 10 "$URL/healthz" | head -c 200; echo
 
 say "5/6 import state"
+# The import of a multi-MB snapshot can outlive the proxy's response window (502) or get the
+# worker OOM-killed mid-request; the worker then restarts. Retry until the keyword count proves the
+# state landed, and never leave the deploy "succeeded" on an empty database.
 if [ -n "${STATE:-}" ]; then
-  curl -fsS --max-time 60 -X POST "$URL/api/state/import" \
-    -H "X-State-Token: $TOKEN" -H "Content-Type: application/json" \
-    --data-binary "@$STATE"; echo
+  for attempt in 1 2 3; do
+    curl -sS --max-time 120 -X POST "$URL/api/state/import" \
+      -H "X-State-Token: $TOKEN" -H "Content-Type: application/json" \
+      --data-binary "@$STATE" || echo "(import attempt $attempt failed)"
+    sleep 5
+    n=$(S exec "$APP" python -m app.cli db-info 2>/dev/null | python3 -c "import json,sys;print(len(json.load(sys.stdin)['keywords']))" 2>/dev/null || echo 0)
+    echo "keywords after attempt $attempt: $n"
+    [ "$n" -gt 0 ] && break
+  done
 fi
 
 say "6/6 verify"
