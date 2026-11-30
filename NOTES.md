@@ -1307,3 +1307,31 @@ listed" looked the same. They are now recorded in `sightings` (lag > 1800) when 
 `FEED_DORMANT_REVISIT_SEC=3600`, `LATE_SIGHT_MAX_MIN=90`; unchanged `RATE_LIMIT_RPS=4.4`,
 `FETCH_WORKERS=16`, `POLL_INTERVAL_SEC=15`, `FEED_REVISIT_MAX_SEC=1560`, 4 `PROXIES`, keywords, filters,
 chat id, card format. Rollback: `env.coolify.bak-20261130T*` (1.9.3 values) + safe-deploy of 1a0ef95.
+
+### (f) Sweep queue now survives a redeploy (fixed, commit 573bfc2)
+
+The state snapshot always exported the `feed_stats` kv row, but `import_state` only restored three
+kv keys, so every deploy started the sweep from zero. With 6,545 regions the first pass takes
+~32 min at ~3.4 regions/s, and unswept regions sort ahead of due revisits, so the regions swept
+first waited past the cap: at 07:27Z 771 active regions were over 1,560 s, at 07:32Z (pass done)
+1,274, max 1,961 s. `feed.merge_stats` now merges the snapshot's queue (newer `t` per region wins)
+and the poller re-reads the row under `feed.STATS_LOCK` before stamping, so an import that lands
+mid-cycle is not overwritten. After a deploy only regions new to the list get a first sweep.
+
+### Measured after deploy 0dhhxlvk7kdtkla2hih7awr9 (0490319), 06:59:35-07:32:42Z (1,987 s)
+
+- healthz ok every minute, version 1.9.4; feedErrors 4, breaker 0, lastError none, Telegram ok,
+  rateLimited 0. Alerts 180 since deploy, 180 distinct, 0 not sent.
+- Sweep 3.29-3.4 regions/s (2.5 before the send fix, same hour of day yesterday-equivalent).
+- Per egress: p1 1.07 rps / 0 throttles, p2 1.07 / 0, p3 0.83 / 37, p4 0.76 / 38. p3/p4 (SMILESERV)
+  throttle in bursts (9/11 in 07:03-07:07, none 07:07-07:14, 9/8 by 07:21), each burst ends in a
+  98 s quarantine, which is why their average is below 1.1. The rate is ~1.1/min per egress vs
+  ~0.5/min before the deploy at 0.73 rps: growing. Retries absorb them (0 request errors).
+- Memory peak 263.7 MB (limit 384 MiB), oom 0.
+- First pass finished 07:32Z: 6,545 swept, 3,985 active, 2,560 dormant (39%). Steady-state demand
+  from that queue is 3.34 regions/s, against 3.3-3.4 capacity: about balanced, cold-tier ages
+  should settle near 1,600 s. `FEED_DORMANT_FRESH_MAX=1` would cut demand to 3.21 (moves ~342
+  fresh listings per 30 min onto the hourly tier); not done.
+- Fixed class alerts: feed alerts from regions that were missing before 1.9.4, e.g. 역곡3동 디올
+  msg 3304 and 안양1동 스톤아일랜드 msg 3311 (via feed). y24eu6f6k84j re-fetched from 순천 조례동's
+  feed (now in the list) matches 루이비통 exact with the live matcher.
