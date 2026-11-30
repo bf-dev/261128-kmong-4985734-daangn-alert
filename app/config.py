@@ -120,6 +120,9 @@ EGRESS_COOLDOWN_SEC = _int("EGRESS_COOLDOWN_SEC", 120)
 ALERT_MAX_AGE_MIN = _int("ALERT_MAX_AGE_MIN", 30)  # never alert on listings older than this
 SEEN_RETENTION_DAYS = _int("SEEN_RETENTION_DAYS", 7)
 ALERT_MAX_AGE_SEC = ALERT_MAX_AGE_MIN * 60
+# Feed brand listings first found between ALERT_MAX_AGE_MIN and this age are recorded as late
+# sightings (never alerted) so a miss audit can prove "found too late". 0 or <= the cap: off.
+LATE_SIGHT_MAX_MIN = _int("LATE_SIGHT_MAX_MIN", 90)
 
 # Margin kept between a region's revisit ceiling and the alert cap. The feed sweep is the only
 # source for a listing the keyword search never ranks, so a cold region must be re-swept inside

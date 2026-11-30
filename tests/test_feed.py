@@ -275,5 +275,32 @@ class FeedCycleTest(unittest.TestCase):
         self.assertEqual(summary.get("feed_matched"), 1)
 
 
+    def test_late_feed_listing_recorded_as_sighting_not_alerted(self):
+        # 1.9.4: a brand listing first found past the cap is not alerted, but leaves a sighting
+        # (lag > cap, under the keyword it names) so a miss audit can tell "late" from "unlisted".
+        self.daangn.fetch_articles = lambda query, timeout=None: []
+        late = datetime.now(timezone.utc) - timedelta(minutes=41)
+        self.feed.fetch_region = lambda region, timeout=None: [{
+            "id": "/kr/buy-sell/feed-late-1/", "url": "", "title": "에르메스 오 드 오랑쥬 세트",
+            "content": "", "price": 40000, "status": "Ongoing", "region": "인계동",
+            "created_at": late.isoformat(timespec="seconds"), "created_dt": late,
+            "thumbnail": "", "boosted_at": None}]
+        self.feed._regions = [{"id": 1291, "name": "인계동", "gu": "수원시 팔달구"}]
+        self.config.FEED_ENABLED = True
+        self.config.FEED_REGIONS_PER_CYCLE = 1
+        kid = self.db.add_keyword("에르메스", "", "", None, None)
+        self.db.execute("UPDATE keywords SET send_count=5 WHERE id=?", (kid,))
+        sent = []
+        self.poller.telegram.send_alert = lambda a, k, **kw: sent.append(a["id"]) or {
+            "detected_at": datetime.now(timezone.utc), "message_id": 1}
+        self.poller.run_cycle()
+        self.assertNotIn("/kr/buy-sell/feed-late-1/", sent)
+        row = self.db.row("SELECT keyword, lag_seconds FROM sightings WHERE article_id=?",
+                          ("/kr/buy-sell/feed-late-1/",))
+        self.assertIsNotNone(row, "a late feed listing left no sighting")
+        self.assertEqual(row["keyword"], "에르메스")
+        self.assertGreater(row["lag_seconds"], 1800)
+
+
 if __name__ == "__main__":
     unittest.main()

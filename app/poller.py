@@ -164,6 +164,37 @@ def record_sightings(keywords: list[Any], merged: dict[int, list[dict[str, Any]]
     return len(fresh)
 
 
+def _record_feed_sighting(keywords: list[Any], article: dict[str, Any]) -> bool:
+    """First sighting of a feed listing, under the keyword it actually names.
+
+    record_sightings() files feed matches under whichever keyword comes first (every feed match is
+    a candidate for every keyword), which made every feed sighting read 고야드. Late listings
+    (past ALERT_MAX_AGE_MIN, inside LATE_SIGHT_MAX_MIN) are only recorded here.
+    """
+    global _sighted
+    aid = article.get("id")
+    if not aid:
+        return False
+    if _sighted is None:
+        try:
+            _sighted = db.known_sighting_ids()
+        except Exception:
+            _sighted = set()
+    if aid in _sighted:
+        return False
+    name = next((kw["keyword"] for kw in keywords if daangn.match_kind(kw["keyword"], article)), "")
+    if not name:
+        return False
+    created = article.get("created_dt")
+    lag = (time.time() - created.timestamp()) if created else None
+    try:
+        db.record_sighting(aid, name, article.get("created_at"), lag, article.get("boosted_at"))
+    except Exception:
+        return False
+    _sighted.add(aid)
+    return True
+
+
 def _iso_between(ts: str | None, minutes: int) -> bool:
     """True when ts is older than `minutes` (or missing)."""
     if not ts:
@@ -424,6 +455,12 @@ def run_cycle() -> dict[str, Any]:
                     # brand matches can produce an alert or a lag measurement; recording every
                     # nationwide listing in sightings would bloat the DB and the snapshot.
                     if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN, feed_now):
+                        # Past the cap: never alerted, but a brand listing first found here is
+                        # recorded as a (late) sighting, so an audit can tell "found too late"
+                        # from "the feed never listed it" (2026-11-30: both looked identical).
+                        if (config.LATE_SIGHT_MAX_MIN > config.ALERT_MAX_AGE_MIN
+                                and daangn.fresh(article, config.LATE_SIGHT_MAX_MIN, feed_now)):
+                            _record_feed_sighting(keywords, article)
                         continue
                     feed_fresh += 1
                     if any(daangn.match_kind(kw["keyword"], article) for kw in keywords):
@@ -431,6 +468,7 @@ def run_cycle() -> dict[str, Any]:
                         feed_kept.append(article)
                         region_hits[rid] = region_hits.get(rid, 0) + 1
                         feed_matched += 1
+                        _record_feed_sighting(keywords, article)
         except daangn.ThrottledError as exc:
             # Rate limited, not a site change. Counted separately so a throttle burst never
             # becomes `all N search requests failed`.
