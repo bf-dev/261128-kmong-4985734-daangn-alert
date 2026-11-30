@@ -1240,3 +1240,70 @@ region swept in both. First full pass after boot took ~1470 s (queue starts empt
 The next lever is per-cycle size again, not workers: 200 regions at 4.4 rps predicts ~1380 s, at
 ~+10-15 MB peak (the feed is streamed since 1.9.2). Do not raise `FETCH_WORKERS` (32 workers OOMed
 at 1.9.1) and do not take per-egress rate past ~1.1 without a measured run.
+
+## 1.9.4 (2026-11-30) 8 reported misses: region list gap + daytime send stall (task 67cf103d)
+
+The customer sent 8 links at 05:59Z (「이정도 누락 있습니다 대충 봤습니다」). Article pages fetched via a
+KR egress, live DB read-only (`/tmp/kmong-work/4985734-missed8/`, disposable). Verdicts:
+
+| link | listing | dong | verdict |
+|---|---|---|---|
+| c35vktunyq64 | 셀린느 트리옹프 캡 450,000 | 인천 검단구 아라동 11007 | sent 05:41:04Z msg 2815 (13 min) |
+| pyno9rmaymwv | 몽클레어 로고 볼캡 35,000 | 춘천 퇴계동 1898 | sent 05:41:48Z msg 2817 (12 min) |
+| 6yq64n8q2uq4 | 에르메스 털 슬리퍼 195,000 | 안산 단원구 중앙동 1518 | sent 04:32:31Z msg 2427 (4 min) |
+| nakvzm1orsw7 | z플립3 톰브라운 에디션 하우징 190,000 | 부천 소사구 소사본1동 1433 | dong missing from regions.json |
+| y24eu6f6k84j | 루이비통 오거나이저 카드지갑 250,000 | 순천 조례동 6707 | dong missing from regions.json |
+| ypmnz8vw18m5 | 루이비통 모노그램 다이어리 35,000 | 광양 중마동 2860 | dong missing from regions.json |
+| 5tmkkxvedbra | 에르메스 스웨이드 퍼 로퍼 195,000 | 안산 단원구 중앙동 1518 | swept dong, never listed (not in feed or exact-title search) |
+| y1kebe36t922 | 에르메스 오 드 오랑쥬 5종 세트 40,000 | 수원 팔달구 인계동 1291 | swept dong, never listed (not in feed or exact-title search) |
+
+All 8 are brand-new posts (boostedAt == createdAt), none hit a price floor, none is a repost.
+
+### (a) Region list gap (fixed)
+
+The 1.9.1 harvester derived 시군구 names from per-시도 `/kr/api/v1/regions/keyword` searches, which
+return at most 100 rows, so 시군구 that never appeared there were never queried: all 전남 시군 (the sido
+is now 전남광주통합특별시), 광주 광산구, 부천 소사구/오정구, 수원 장안구, 성남 수정구, 안양 만안구, 군포,
+의왕, 오산, 여주, 동두천, 서울 종로구, 인천 제물포구 and most of the shared 중구/동구/서구 names.
+`scripts/regions/harvest_regions.py` (seeds every 시군구 by name, then walks every '<시도> <시군구>' pair
+seen in results until nothing new appears; 511 queries; no pair query hit the 100 cap) +
+`scripts/regions/build_regions.py` give **6,545 regions** (was 5,119, +1,426, 0 removed). Two of the
+three affected listings were still in their own 동 feed at audit time (positions 228 and 87).
+
+### (b) The region feed is a ranked mix, not a complete list (not fixable here)
+
+One 인계동 page had 130 order inversions by boostedAt; of 30 인계동 listings visible in 우만1동's
+feed inside 인계동's window, 28 were absent from 인계동's own feed. Some listings never surface on
+the web at all: both "never listed" misses are also absent from the exact-title search (93 / 108
+results). More sweeps would not find those.
+
+### (c) Daytime sweep stall (fixed)
+
+The send phase ran serially inside the cycle (~2-3 s per alert, 5-9 alerts/min by day), so at 06:20Z
+the sweep was 2.5 regions/s (0.73 req/s per egress, 60 s cycles) against 3.54 at night, and
+`feed_stats` showed region age max 1,898 s with 872 of 5,119 regions past the 1,560 s ceiling, i.e.
+past the 1,800 s alert cap. `SEND_ASYNC=1` runs each cycle's batch on a sender thread while the next
+cycle fetches; the next cycle joins it before choosing candidates (no duplicate, order unchanged,
+`tests/test_send_async.py`).
+
+### (d) Fitting 6,545 regions: dormant tier
+
+Sample of 400 random regions at 06:42Z (peak hour): 38% had **zero** listings of any kind younger
+than 30 min in their feed (64 of 69 읍/면 sampled). `feed_stats` now stores `f` (fresh listings in the
+last successful sweep); `FEED_DORMANT_FRESH_MAX=0` + `FEED_DORMANT_REVISIT_SEC=3600` revisit those
+every hour instead of every 26 min. Any fresh listing (or a brand hit) puts the region back on the
+normal tiers at its next sweep. This is the one deliberate exception to the ceiling clamp.
+`FEED_REGIONS_PER_CYCLE` 150 -> 200 (fewer idle cycle edges).
+
+### (e) Late sightings
+
+Feed brand matches older than the cap used to leave no trace, so "found too late" and "never
+listed" looked the same. They are now recorded in `sightings` (lag > 1800) when younger than
+`LATE_SIGHT_MAX_MIN` (90), under the keyword they actually name (feed sightings used to all read 고야드).
+
+### Live config (env.coolify)
+
+`APP_VERSION=1.9.4`, `SEND_ASYNC=1`, `FEED_REGIONS_PER_CYCLE=200`, `FEED_DORMANT_FRESH_MAX=0`,
+`FEED_DORMANT_REVISIT_SEC=3600`, `LATE_SIGHT_MAX_MIN=90`; unchanged `RATE_LIMIT_RPS=4.4`,
+`FETCH_WORKERS=16`, `POLL_INTERVAL_SEC=15`, `FEED_REVISIT_MAX_SEC=1560`, 4 `PROXIES`, keywords, filters,
+chat id, card format. Rollback: `env.coolify.bak-20261130T*` (1.9.3 values) + safe-deploy of 1a0ef95.
