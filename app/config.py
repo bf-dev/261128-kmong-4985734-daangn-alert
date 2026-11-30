@@ -147,6 +147,13 @@ def feed_revisit_warning() -> str | None:
 
 # Alerting guards
 MAX_SENDS_PER_CYCLE = _int("MAX_SENDS_PER_CYCLE", 15)
+# Pipeline the Telegram sends (1.9.4): a cycle's batch goes out on a sender thread while the next
+# cycle fetches. Each send is ~2-3 s (photo download + upload), so at the daytime rate of 5-9
+# alerts a minute a serial send phase held the fetch pool idle for ~20 s of every ~60 s cycle:
+# measured 2026-11-30 06:20Z, 2.5 feed regions/s (0.73 req/s per egress) against 3.54 at night,
+# and the national revisit drifted to 1,900 s, past the 1,800 s alert cap. The next cycle joins
+# the previous batch before it picks candidates, so dedup and ordering are unchanged.
+SEND_ASYNC = os.environ.get("SEND_ASYNC", "0") not in ("0", "false", "no")
 # A keyword that has never sent anything only alerts on listings created after it was added, so
 # adding a keyword (or restoring state on a fresh container) can never dump the existing backlog.
 COLD_WINDOW_ONLY = os.environ.get("COLD_WINDOW_ONLY", "1") not in ("0", "false", "no")

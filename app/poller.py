@@ -31,6 +31,7 @@ _send_fail_streak = 0
 _attempts: dict[str, int] = {}
 _device_lock = threading.Lock()
 _sighted: set[str] | None = None          # article ids already in the sightings table
+_sender: threading.Thread | None = None   # the previous cycle's send batch (SEND_ASYNC)
 
 # A Telegram error that is about the destination chat, not about this listing: the bot cannot
 # message the customer yet (they have not pressed 시작), the chat id is wrong, or the bot was
@@ -232,8 +233,84 @@ def release_memory() -> None:
 
 # --- one cycle -----------------------------------------------------------
 
-def run_cycle() -> dict[str, Any]:
+def _send_batch(batch: list[tuple[Any, dict[str, Any]]], flushing: bool,
+                flush_deadline: float | None, now: datetime,
+                via: dict[int, dict[str, str]], summary: dict[str, Any]) -> None:
+    """Send one cycle's chosen candidates to Telegram, serially, recording each result."""
     global _send_fail_streak
+    send_blocked = False
+    for kw, article in batch:
+        if send_blocked:
+            break
+        touch_progress()      # a long flush sends for minutes; keep the stall heartbeat fresh
+        if flush_deadline is not None and time.monotonic() > flush_deadline:
+            summary["flush_deferred"] = summary.get("flush_deferred", 0) + 1
+            break
+        aid = article["id"]
+        # Re-check the age right before sending: a candidate found at 29 minutes must not
+        # go out at 31 minutes. During a flush the reference is the cycle start, so listings
+        # that were inside the window when it began are not lost mid-drain.
+        if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN,
+                            now if flushing else datetime.now(timezone.utc)):
+            continue
+        with _device_lock:
+            if _attempts.get(aid, 0) >= 5:
+                continue
+        try:
+            result = _send_with_rate_limit_retry(article, kw["keyword"], chat_id())
+        except telegram.TelegramRateLimit as exc:
+            # Still limited after the backoff: stop this cycle and keep the rest retryable.
+            STATE.telegram_ok = True            # a 429 proves the bot itself works
+            STATE.telegram_error = str(exc)[:300]
+            summary["send_throttled"] = summary.get("send_throttled", 0) + 1
+            send_blocked = True
+            break
+        except Exception as exc:
+            _send_fail_streak += 1
+            chat_bad = _chat_unreachable(exc)
+            # telegram_ok is BOT health (getMe at boot, a 401 flips it). A destination-chat error
+            # (customer has not pressed 시작 yet) is recorded in telegram_error but must not read
+            # as "the bot is broken" on /healthz.
+            if not chat_bad:
+                STATE.telegram_ok = False
+            STATE.telegram_error = str(exc)[:300]
+            db.bump_stat(_today(), "errors")
+            if not chat_bad:
+                with _device_lock:
+                    _attempts[aid] = _attempts.get(aid, 0) + 1
+            db.record_alert(via=via.get(kw["id"], {}).get(aid), article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
+                            title=article["title"], price=article.get("price"), region=article.get("region"),
+                            article_created_at=article.get("created_at"), detected_at=db.iso(),
+                            status="error", error=str(exc)[:500])
+            # A dead token must not spin through every keyword every cycle.
+            if _send_fail_streak >= 2:
+                send_blocked = True
+            continue
+
+        _send_fail_streak = 0
+        STATE.telegram_ok = True
+        STATE.telegram_error = None
+        detected_at: datetime = result.get("detected_at") or now
+        created_dt: datetime | None = article.get("created_dt")
+        lag = (detected_at - created_dt).total_seconds() if created_dt else None
+        sent_at = datetime.now(timezone.utc)
+        db.mark_seen(aid, kw["id"], kw["keyword"], article.get("created_at") or "")
+        db.bump_send_count(kw["id"])
+        db.bump_stat(_today(), "sent")
+        db.record_alert(via=via.get(kw["id"], {}).get(aid), article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
+                        title=article["title"], price=article.get("price"), region=article.get("region"),
+                        article_created_at=article.get("created_at"), detected_at=detected_at.isoformat(timespec="seconds"),
+                        sent_at=sent_at.isoformat(timespec="seconds"), lag_seconds=lag,
+                        photo=1 if result.get("photo") else 0, status="sent",
+                        message_id=result.get("message_id"))
+        STATE.alerts_total += 1
+        STATE.alerts_cycle += 1
+        STATE.last_alert_at = db.iso()
+        summary["alerts"] += 1
+
+
+def run_cycle() -> dict[str, Any]:
+    global _sender
     started = time.time()
     STATE.cycles += 1
     touch_progress()          # a cycle that just began is live, not stalled
@@ -438,8 +515,13 @@ def run_cycle() -> dict[str, Any]:
         STATE.last_error = None
         STATE.throttled_until = br.until_iso()
 
+    # The previous cycle's sends (SEND_ASYNC) must be finished before this cycle picks its
+    # candidates: a listing still in flight is not in the seen set yet and would go out twice.
+    if not _join_sender():
+        summary["sender_busy"] = True
+        _finish_cycle(started, summary)
+        return summary
     now = datetime.now(timezone.utc)
-    send_blocked = False
     candidates: list[tuple[Any, dict[str, Any]]] = []
     # A keyword that has never alerted anything only matches listings created after it was added,
     # so a fresh container or a new keyword cannot backfill the existing index. This is the whole
@@ -544,75 +626,22 @@ def run_cycle() -> dict[str, Any]:
         send_budget = config.MAX_SENDS_PER_CYCLE
         flush_deadline = None
 
-    for kw, article in candidates[:send_budget]:
-        if send_blocked:
-            break
-        touch_progress()      # a long flush sends for minutes; keep the stall heartbeat fresh
-        if flush_deadline is not None and time.monotonic() > flush_deadline:
-            summary["flush_deferred"] = summary.get("flush_deferred", 0) + 1
-            break
-        aid = article["id"]
-        # Re-check the age right before sending: a candidate found at 29 minutes must not
-        # go out at 31 minutes. During a flush the reference is the cycle start, so listings
-        # that were inside the window when it began are not lost mid-drain.
-        if not daangn.fresh(article, config.ALERT_MAX_AGE_MIN,
-                            now if flushing else datetime.now(timezone.utc)):
-            continue
-        with _device_lock:
-            if _attempts.get(aid, 0) >= 5:
-                continue
-        try:
-            result = _send_with_rate_limit_retry(article, kw["keyword"], chat_id())
-        except telegram.TelegramRateLimit as exc:
-            # Still limited after the backoff: stop this cycle and keep the rest retryable.
-            STATE.telegram_ok = True            # a 429 proves the bot itself works
-            STATE.telegram_error = str(exc)[:300]
-            summary["send_throttled"] = summary.get("send_throttled", 0) + 1
-            send_blocked = True
-            break
-        except Exception as exc:
-            _send_fail_streak += 1
-            chat_bad = _chat_unreachable(exc)
-            # telegram_ok is BOT health (getMe at boot, a 401 flips it). A destination-chat error
-            # (customer has not pressed 시작 yet) is recorded in telegram_error but must not read
-            # as "the bot is broken" on /healthz.
-            if not chat_bad:
-                STATE.telegram_ok = False
-            STATE.telegram_error = str(exc)[:300]
-            db.bump_stat(_today(), "errors")
-            if not chat_bad:
-                with _device_lock:
-                    _attempts[aid] = _attempts.get(aid, 0) + 1
-            db.record_alert(via=via.get(kw["id"], {}).get(aid), article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
-                            title=article["title"], price=article.get("price"), region=article.get("region"),
-                            article_created_at=article.get("created_at"), detected_at=db.iso(),
-                            status="error", error=str(exc)[:500])
-            # A dead token must not spin through every keyword every cycle.
-            if _send_fail_streak >= 2:
-                send_blocked = True
-            continue
+    # Sends run in a pipeline when SEND_ASYNC is on: this batch goes out on the sender thread
+    # while the next cycle's fetch phase runs. The next cycle joins it before choosing its own
+    # candidates (above), so the seen set is always current and sends stay strictly serial.
+    batch = (candidates[:send_budget], flushing, flush_deadline, now, via, summary)
+    if config.SEND_ASYNC and candidates:
+        summary["send_queued"] = min(len(candidates), send_budget)
+        _sender = threading.Thread(target=_send_batch, args=batch, name="sender", daemon=True)
+        _sender.start()
+    else:
+        _send_batch(*batch)
 
-        _send_fail_streak = 0
-        STATE.telegram_ok = True
-        STATE.telegram_error = None
-        detected_at: datetime = result.get("detected_at") or now
-        created_dt: datetime | None = article.get("created_dt")
-        lag = (detected_at - created_dt).total_seconds() if created_dt else None
-        sent_at = datetime.now(timezone.utc)
-        db.mark_seen(aid, kw["id"], kw["keyword"], article.get("created_at") or "")
-        db.bump_send_count(kw["id"])
-        db.bump_stat(_today(), "sent")
-        db.record_alert(via=via.get(kw["id"], {}).get(aid), article_id=aid, keyword_id=kw["id"], keyword=kw["keyword"],
-                        title=article["title"], price=article.get("price"), region=article.get("region"),
-                        article_created_at=article.get("created_at"), detected_at=detected_at.isoformat(timespec="seconds"),
-                        sent_at=sent_at.isoformat(timespec="seconds"), lag_seconds=lag,
-                        photo=1 if result.get("photo") else 0, status="sent",
-                        message_id=result.get("message_id"))
-        STATE.alerts_total += 1
-        STATE.alerts_cycle += 1
-        STATE.last_alert_at = db.iso()
-        summary["alerts"] += 1
+    _finish_cycle(started, summary)
+    return summary
 
+
+def _finish_cycle(started: float, summary: dict[str, Any]) -> None:
     summary["schema_errors"] = summary["schema_errors"] or 0
     STATE.schema_errors = summary["schema_errors"]
     STATE.fetch_errors = summary["fetch_errors"]
@@ -620,7 +649,21 @@ def run_cycle() -> dict[str, Any]:
     STATE.last_cycle_epoch = time.time()
     STATE.last_cycle_ms = int((time.time() - started) * 1000)
     evaluate_watchdog(summary)
-    return summary
+
+
+def _join_sender(timeout: float | None = None) -> bool:
+    """Wait for the previous cycle's sender thread. False when it is still running."""
+    global _sender
+    t = _sender
+    if t is None:
+        return True
+    if timeout is None:
+        timeout = config.BACKLOG_FLUSH_MAX_SEC + 120
+    t.join(timeout)
+    if t.is_alive():
+        return False
+    _sender = None
+    return True
 
 
 def _today() -> str:
