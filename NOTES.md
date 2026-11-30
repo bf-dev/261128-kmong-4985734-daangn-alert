@@ -1303,7 +1303,7 @@ listed" looked the same. They are now recorded in `sightings` (lag > 1800) when 
 
 ### Live config (env.coolify)
 
-`APP_VERSION=1.9.4`, `SEND_ASYNC=1`, `FEED_REGIONS_PER_CYCLE=200`, `FEED_DORMANT_FRESH_MAX=0`,
+`APP_VERSION=1.9.4`, `SEND_ASYNC=1`, `FEED_REGIONS_PER_CYCLE=200`, `FEED_DORMANT_FRESH_MAX=4` (0 until 07:52Z, see (g)),
 `FEED_DORMANT_REVISIT_SEC=3600`, `LATE_SIGHT_MAX_MIN=90`; unchanged `RATE_LIMIT_RPS=4.4`,
 `FETCH_WORKERS=16`, `POLL_INTERVAL_SEC=15`, `FEED_REVISIT_MAX_SEC=1560`, 4 `PROXIES`, keywords, filters,
 chat id, card format. Rollback: `env.coolify.bak-20261130T*` (1.9.3 values) + safe-deploy of 1a0ef95.
@@ -1330,8 +1330,31 @@ mid-cycle is not overwritten. After a deploy only regions new to the list get a 
 - Memory peak 263.7 MB (limit 384 MiB), oom 0.
 - First pass finished 07:32Z: 6,545 swept, 3,985 active, 2,560 dormant (39%). Steady-state demand
   from that queue is 3.34 regions/s, against 3.3-3.4 capacity: about balanced, cold-tier ages
-  should settle near 1,600 s. `FEED_DORMANT_FRESH_MAX=1` would cut demand to 3.21 (moves ~342
-  fresh listings per 30 min onto the hourly tier); not done.
+  should settle near 1,600 s. It did not: see (g).
 - Fixed class alerts: feed alerts from regions that were missing before 1.9.4, e.g. 역곡3동 디올
   msg 3304 and 안양1동 스톤아일랜드 msg 3311 (via feed). y24eu6f6k84j re-fetched from 순천 조례동's
   feed (now in the list) matches 루이비통 exact with the live matcher.
+
+### (g) Over capacity by day: dormant threshold 0 -> 4 (env only)
+
+Deploy r88jajyg2zlvwirmctip65bp (5acac37, 07:35Z) carried the queue across (import response
+`"feed_stats": 6545`, no first pass). Then 07:37-07:49Z: sweep 2.5-3.25 regions/s while p3/p4 were
+throttled again (11/11 in 4 min, ~0.41 rps), and the active regions over 1,560 s stayed at
+1,208-1,269 (max 2,101 s): demand (3.34) above capacity. p3 and p4 throttle at the SAME moments
+(9/11, 9/8, 5/5, 10/9, 11/11 in the same 2-min samples): Daangn limits the SMILESERV range as a
+whole, not each IP, so they behave like one ~1.5 rps egress by day.
+
+`FEED_DORMANT_FRESH_MAX=4` (deploy b39tmmafk3j1w5tb6axk4xia, 07:52Z, env only): a zero-hit region
+whose last feed held at most 4 listings younger than 30 min is revisited hourly. Model on the
+08:02Z queue (demand regions/s, modeled late brand listings per hour, the model overstates brand
+volume ~1.5x): k=0 3.14/0, k=1 3.05/1.1, k=2 2.96/3.0, k=3 2.88/5.7, k=4 2.81/8.7. Being over
+capacity costs more: every cold active region slips together, the busiest included. Lower k when
+there is more egress capacity (and only then).
+
+Measured 07:56:29-08:17:23Z (1,254 s) after b39tmmafk3j1w5tb6axk4xia: healthz ok every minute,
+1.9.4; feedErrors 1, breaker 0, lastError none; 114 alerts, distinct = total, 0 not sent; sweep
+2.68 regions/s with slack; p1 0.88 rps / 0, p2 0.88 / 0, p3 0.76 / 11, p4 0.75 / 41 (0 throttles
+until 08:12, then a burst); active max 1,555 s and 0 active regions over 1,560 s at 08:13Z;
+dormant 4,071; memory peak 234 MB (282 MB right after the 07:35 import), oom 0. All 1,426 added
+regions swept (1433, 6707, 2860 included); feed alerts from them: 역곡3동 msg 3304, 안양1동 msg
+3311, 수진2동 msg 3586.
