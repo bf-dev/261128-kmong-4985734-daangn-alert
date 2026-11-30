@@ -1322,7 +1322,7 @@ mid-cycle is not overwritten. After a deploy only regions new to the list get a 
 
 - healthz ok every minute, version 1.9.4; feedErrors 4, breaker 0, lastError none, Telegram ok,
   rateLimited 0. Alerts 180 since deploy, 180 distinct, 0 not sent.
-- Sweep 3.29-3.4 regions/s (2.5 before the send fix, same hour of day yesterday-equivalent).
+- Sweep 3.29-3.4 regions/s (2.5 at 06:20Z, before the send fix).
 - Per egress: p1 1.07 rps / 0 throttles, p2 1.07 / 0, p3 0.83 / 37, p4 0.76 / 38. p3/p4 (SMILESERV)
   throttle in bursts (9/11 in 07:03-07:07, none 07:07-07:14, 9/8 by 07:21), each burst ends in a
   98 s quarantine, which is why their average is below 1.1. The rate is ~1.1/min per egress vs
