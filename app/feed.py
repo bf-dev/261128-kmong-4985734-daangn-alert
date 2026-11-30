@@ -43,6 +43,61 @@ from . import config, daangn
 
 _regions: list[dict[str, Any]] | None = None
 _regions_lock = threading.Lock()
+# Serialises every read-modify-write of the `feed_stats` kv row (the poller's end-of-sweep stamp
+# and a state import), so an import that lands mid-cycle is not overwritten by the cycle's copy.
+STATS_LOCK = threading.Lock()
+
+
+def load_stats() -> dict[str, Any]:
+    """The persisted sweep queue {region_id: {"t", "y", "f"}}; {} when missing or unreadable."""
+    from . import db
+    try:
+        stats = json.loads(db.kv_get("feed_stats", "") or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return stats if isinstance(stats, dict) else {}
+
+
+def save_stats(stats: dict[str, Any]) -> None:
+    from . import db
+    db.kv_set("feed_stats", json.dumps(stats, separators=(",", ":")))
+
+
+def merge_stats(incoming: Any) -> int:
+    """Merge a snapshot's sweep queue into the live one, keeping the newer sweep per region.
+
+    Without this every redeploy started the sweep from scratch: on 2026-11-30 the 6,545-region
+    first pass took ~32 min at ~3.4 regions/s, so the regions swept first waited past the
+    1,800 s alert cap (771 active regions over 1,560 s at 07:27Z) until the pass ended.
+    Returns how many region entries were taken from the snapshot.
+    """
+    if isinstance(incoming, str):
+        try:
+            incoming = json.loads(incoming)
+        except ValueError:
+            return 0
+    if not isinstance(incoming, dict):
+        return 0
+    taken = 0
+    with STATS_LOCK:
+        cur = load_stats()
+        for rid, entry in incoming.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                t = float(entry.get("t") or 0)
+            except (TypeError, ValueError):
+                continue
+            if t <= 0:
+                continue
+            have = cur.get(str(rid))
+            if isinstance(have, dict) and float(have.get("t") or 0) >= t:
+                continue
+            cur[str(rid)] = entry
+            taken += 1
+        if taken:
+            save_stats(cur)
+    return taken
 
 
 def region_cookie(region_id: Any, region_name: str) -> str:

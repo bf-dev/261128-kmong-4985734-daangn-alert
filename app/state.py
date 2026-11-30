@@ -97,6 +97,13 @@ def import_state(data: dict[str, Any], replace: bool = False) -> dict[str, int]:
     for key, value in (data.get("kv") or {}).items():
         if key in ("admin_password_hash", "telegram_chat_id", "global_on"):
             db.kv_set(key, str(value))
+        elif key == "feed_stats":
+            # The sweep queue: a redeploy resumes it instead of re-running the whole first pass.
+            try:
+                from . import feed
+                out["feed_stats"] = feed.merge_stats(value)
+            except Exception:
+                pass
     save()
     return out
 

@@ -340,5 +340,44 @@ class DormantTierTest(unittest.TestCase):
             self.feed._regions = None
 
 
+
+class FeedStatsPersistTest(unittest.TestCase):
+    """1.9.4: the sweep queue survives a redeploy (state import), keeping the newer sweep."""
+
+    @classmethod
+    def setUpClass(cls):
+        from app import config, db, feed, state
+        config.DATA_DIR = Path(TMP.name)
+        config.DB_PATH = Path(TMP.name) / "alert.db"
+        db.connect()
+        cls.db, cls.feed, cls.state = db, feed, state
+
+    def setUp(self):
+        self.db.kv_set("feed_stats", "{}")
+
+    def test_import_restores_queue_and_keeps_newer_live_entry(self):
+        # The new container already swept region 2 after the snapshot was taken.
+        self.feed.save_stats({"2": {"t": 2000, "y": 0, "f": 4}})
+        snap = {"keywords": [], "seen": [], "alerts": [],
+                "kv": {"feed_stats": json.dumps({"1": {"t": 1000, "y": 3, "f": 9},
+                                                 "2": {"t": 1500, "y": 9, "f": 9},
+                                                 "bad": "x"})}}
+        out = self.state.import_state(snap)
+        self.assertEqual(out.get("feed_stats"), 1)
+        stats = self.feed.load_stats()
+        self.assertEqual(stats["1"], {"t": 1000, "y": 3, "f": 9})
+        self.assertEqual(stats["2"]["t"], 2000)
+        self.assertNotIn("bad", stats)
+
+    def test_export_carries_queue(self):
+        self.feed.save_stats({"7": {"t": 123, "y": 1}})
+        kv = self.state.export_state()["kv"]
+        self.assertEqual(json.loads(kv["feed_stats"]), {"7": {"t": 123, "y": 1}})
+
+    def test_merge_ignores_garbage(self):
+        self.assertEqual(self.feed.merge_stats("not json"), 0)
+        self.assertEqual(self.feed.merge_stats([1, 2]), 0)
+        self.assertEqual(self.feed.merge_stats({"1": {"t": 0}}), 0)
+
 if __name__ == "__main__":
     unittest.main()

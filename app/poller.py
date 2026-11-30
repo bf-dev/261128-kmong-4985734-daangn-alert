@@ -399,12 +399,7 @@ def run_cycle() -> dict[str, Any]:
     feed_regions: list[dict[str, Any]] = []
     feed_stats: dict[str, Any] = {}
     if config.FEED_ENABLED and config.FEED_REGIONS_PER_CYCLE > 0:
-        try:
-            feed_stats = json.loads(db.kv_get("feed_stats", "") or "{}")
-            if not isinstance(feed_stats, dict):
-                feed_stats = {}
-        except (ValueError, TypeError):
-            feed_stats = {}
+        feed_stats = feed.load_stats()
         feed_regions = feed.pick_due(feed_stats, config.FEED_REGIONS_PER_CYCLE, time.time())
         if feed_regions:
             STATE.feed_cursor = len(feed_stats)
@@ -522,6 +517,7 @@ def run_cycle() -> dict[str, Any]:
         # queue); its brand-hit count is what sets its next revisit interval.
         try:
             swept_at = int(time.time())
+            stamped: dict[str, Any] = {}
             for region in feed_regions:
                 rid = region.get("id")
                 prev = feed_stats.get(str(rid)) or {}
@@ -534,8 +530,13 @@ def run_cycle() -> dict[str, Any]:
                     # Activity of the feed itself (any listing inside the cap): drives the dormant
                     # tier. A failed fetch keeps no "f", so it is never mistaken for dormant.
                     entry["f"] = int(region_fresh.get(rid, 0))
-                feed_stats[str(rid)] = entry
-            db.kv_set("feed_stats", json.dumps(feed_stats, separators=(",", ":")))
+                stamped[str(rid)] = entry
+            # Re-read under the lock and write only this sweep's regions, so a state import
+            # that merged a snapshot's queue during this cycle is kept (feed.merge_stats).
+            with feed.STATS_LOCK:
+                feed_stats = feed.load_stats()
+                feed_stats.update(stamped)
+                feed.save_stats(feed_stats)
             STATE.feed_cursor = len(feed_stats)
         except Exception:
             pass
