@@ -125,7 +125,7 @@ def fetch_region(region: dict[str, Any], timeout: int | None = None) -> list[dic
     return parse_feed_html(text)
 
 
-def revisit_sec(hits: int) -> int:
+def revisit_sec(hits: int, fresh: int | None = None) -> int:
     """How long until a region whose last feed carried `hits` brand listings is swept again.
 
     Every tier is clamped to config.feed_revisit_ceiling() (the alert cap minus a safety
@@ -141,6 +141,14 @@ def revisit_sec(hits: int) -> int:
         tier = 1200
     else:
         tier = config.FEED_REVISIT_MAX_SEC
+        # Dormant tier (1.9.4): a 동 whose last feed carried no listing at all newer than the
+        # alert cap (fresh == 0, typically a rural 면 whose newest post is hours old) is the one
+        # place where a longer interval costs almost nothing, and it is what lets the complete
+        # 6,545-region list fit the rate budget. Deliberately NOT clamped to the ceiling; a
+        # listing found there past the cap is recorded as a late sighting (LATE_SIGHT_MAX_MIN).
+        if (fresh is not None and fresh <= config.FEED_DORMANT_FRESH_MAX
+                and config.FEED_DORMANT_REVISIT_SEC > config.feed_revisit_ceiling()):
+            return config.FEED_DORMANT_REVISIT_SEC
     return min(tier, config.feed_revisit_ceiling())
 
 
@@ -162,7 +170,9 @@ def pick_due(stats: dict[str, dict], count: int, now_ts: float) -> list[dict[str
         if not st:
             order.append((0.0, r))
         else:
-            order.append((float(st.get("t") or 0) + revisit_sec(int(st.get("y") or 0)), r))
+            f = st.get("f")
+            order.append((float(st.get("t") or 0)
+                          + revisit_sec(int(st.get("y") or 0), None if f is None else int(f)), r))
     order.sort(key=lambda x: x[0])
     due = [r for due_at, r in order if due_at <= now_ts]
     return (due or [r for _, r in order])[:count]

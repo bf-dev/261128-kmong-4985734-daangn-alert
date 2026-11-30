@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.9.3")
+APP_VERSION = os.environ.get("APP_VERSION", "1.9.4")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -128,6 +128,11 @@ LATE_SIGHT_MAX_MIN = _int("LATE_SIGHT_MAX_MIN", 90)
 # source for a listing the keyword search never ranks, so a cold region must be re-swept inside
 # the window with room for a cycle or two of jitter.
 FEED_REVISIT_SAFETY_SEC = _int("FEED_REVISIT_SAFETY_SEC", 240)
+# Dormant tier: a region whose last feed held <= FEED_DORMANT_FRESH_MAX listings (of any kind)
+# younger than the alert cap is revisited every FEED_DORMANT_REVISIT_SEC instead of the cold
+# ceiling. 0 (default) or anything <= the ceiling disables it.
+FEED_DORMANT_FRESH_MAX = _int("FEED_DORMANT_FRESH_MAX", 0)
+FEED_DORMANT_REVISIT_SEC = _int("FEED_DORMANT_REVISIT_SEC", 0)
 
 
 def feed_revisit_ceiling() -> int:

@@ -424,6 +424,8 @@ def run_cycle() -> dict[str, Any]:
     feed_kept: list[dict[str, Any]] = []
     feed_kept_ids: set[str] = set()
     region_hits: dict[Any, int] = {}
+    region_fresh: dict[Any, int] = {}     # listings (any) inside the alert cap, per region
+    region_ok: set[Any] = set()           # regions whose feed request succeeded this cycle
     feed_items = 0
     feed_fresh = 0
     feed_matched = 0
@@ -441,6 +443,7 @@ def run_cycle() -> dict[str, Any]:
             else:
                 region = obj
                 rid = region.get("id")
+                region_ok.add(rid)
                 STATE.feed_regions += 1
                 STATE.feed_items += len(rows)
                 STATE.feed_last_region = f'{region.get("gu") or region.get("name")}/{region.get("name")}'
@@ -463,6 +466,7 @@ def run_cycle() -> dict[str, Any]:
                             _record_feed_sighting(keywords, article)
                         continue
                     feed_fresh += 1
+                    region_fresh[rid] = region_fresh.get(rid, 0) + 1
                     if any(daangn.match_kind(kw["keyword"], article) for kw in keywords):
                         feed_kept_ids.add(aid)
                         feed_kept.append(article)
@@ -525,7 +529,12 @@ def run_cycle() -> dict[str, Any]:
                 # while even when this particular sweep caught nothing fresh (the listing it
                 # produced may already be older than the 30-minute alert window).
                 y = max(int(region_hits.get(rid, 0)), int(prev.get("y") or 0) - 1, 0)
-                feed_stats[str(rid)] = {"t": swept_at, "y": y}
+                entry = {"t": swept_at, "y": y}
+                if rid in region_ok:
+                    # Activity of the feed itself (any listing inside the cap): drives the dormant
+                    # tier. A failed fetch keeps no "f", so it is never mistaken for dormant.
+                    entry["f"] = int(region_fresh.get(rid, 0))
+                feed_stats[str(rid)] = entry
             db.kv_set("feed_stats", json.dumps(feed_stats, separators=(",", ":")))
             STATE.feed_cursor = len(feed_stats)
         except Exception:

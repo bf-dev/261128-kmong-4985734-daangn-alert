@@ -302,5 +302,43 @@ class FeedCycleTest(unittest.TestCase):
         self.assertGreater(row["lag_seconds"], 1800)
 
 
+class DormantTierTest(unittest.TestCase):
+    """1.9.4: only a region whose last feed held no fresh listing at all gets the longer interval."""
+
+    def setUp(self):
+        from app import config, feed
+        self.config, self.feed = config, feed
+        self.orig = (config.FEED_DORMANT_FRESH_MAX, config.FEED_DORMANT_REVISIT_SEC)
+
+    def tearDown(self):
+        self.config.FEED_DORMANT_FRESH_MAX, self.config.FEED_DORMANT_REVISIT_SEC = self.orig
+
+    def test_disabled_by_default(self):
+        self.config.FEED_DORMANT_REVISIT_SEC = 0
+        self.assertEqual(self.feed.revisit_sec(0, 0), self.feed.revisit_sec(0))
+
+    def test_dormant_only_when_feed_was_quiet(self):
+        self.config.FEED_DORMANT_FRESH_MAX = 0
+        self.config.FEED_DORMANT_REVISIT_SEC = 2400
+        ceiling = self.config.feed_revisit_ceiling()
+        self.assertEqual(self.feed.revisit_sec(0, 0), 2400)
+        self.assertEqual(self.feed.revisit_sec(0, 1), ceiling)       # any fresh listing: normal
+        self.assertEqual(self.feed.revisit_sec(0, None), ceiling)    # unknown (failed fetch): normal
+        self.assertEqual(self.feed.revisit_sec(1, 0), 1200)          # brand hits win
+        self.assertEqual(self.feed.revisit_sec(8, 0), 180)
+
+    def test_pick_due_uses_feed_activity(self):
+        self.config.FEED_DORMANT_FRESH_MAX = 0
+        self.config.FEED_DORMANT_REVISIT_SEC = 2400
+        self.feed._regions = [{"id": 1, "name": "quiet", "gu": "g"}, {"id": 2, "name": "busy", "gu": "g"}]
+        try:
+            now = 100000.0
+            stats = {"1": {"t": now - 1700, "y": 0, "f": 0}, "2": {"t": now - 1700, "y": 0, "f": 4}}
+            due = [r["id"] for r in self.feed.pick_due(stats, 1, now)]
+            self.assertEqual(due, [2])
+        finally:
+            self.feed._regions = None
+
+
 if __name__ == "__main__":
     unittest.main()
