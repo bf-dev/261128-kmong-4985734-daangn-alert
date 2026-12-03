@@ -80,7 +80,15 @@ TOKEN=$(cat "$TOKENFILE")
 if ! grep -q '^STATE_IMPORT_TOKEN=' "$ENVFILE"; then
   umask 077; printf 'STATE_IMPORT_TOKEN=%s\n' "$TOKEN" >> "$ENVFILE"
 fi
-"$NW" env "$APP" --file "$ENVFILE" --runtime-only >/dev/null && echo "env applied"
+# `set -e` does not stop on the left side of `&&`, so a refused env file (nw-deploy only accepts
+# one under /tmp/kmong-work/4985734-*/ or the project folder) used to deploy silently with the old
+# env (2026-12-03). Fail loudly instead.
+if ENVOUT=$("$NW" env "$APP" --file "$ENVFILE" --runtime-only 2>&1); then
+  echo "env applied"
+else
+  echo "FATAL: env apply failed: $(printf '%s' "$ENVOUT" | grep -o '"error": "[^"]*"' | head -1)" >&2
+  exit 1
+fi
 
 say "3/6 deploy"
 # Coolify's own health view goes stale (reports unhealthy while docker says healthy and
