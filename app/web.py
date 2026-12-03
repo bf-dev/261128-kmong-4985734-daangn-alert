@@ -7,7 +7,7 @@ from flask import (Flask, abort, flash, jsonify, redirect, render_template, requ
                    session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import config, daangn, db, poller, state, throttle
+from . import config, daangn, db, feed, poller, state, throttle
 
 KST = timezone(timedelta(hours=9))
 app = Flask(__name__)
@@ -425,6 +425,8 @@ def healthz():
             "feedRevisitMaxSec": config.FEED_REVISIT_MAX_SEC,
             "feedRevisitCeilingSec": config.feed_revisit_ceiling(),
             "feedRevisitSafetySec": config.FEED_REVISIT_SAFETY_SEC,
+            "feedWarmSec": config.FEED_WARM_SEC,
+            "feedQueue": dict(feed.QUEUE),
             "feedRegionTotal": st.feed_regions_total,
             "feedCursor": st.feed_cursor,
             "feedLastRegion": st.feed_last_region,

@@ -273,6 +273,10 @@ class FeedCycleTest(unittest.TestCase):
         self.assertEqual(sent.count("/kr/buy-sell/feed-dup-x/"), 1,
                          "a listing seen in two region feeds was alerted more than once")
         self.assertEqual(summary.get("feed_matched"), 1)
+        # 1.9.5: the region that produced the brand hit is stamped warm ("h"), the other is not.
+        stats = self.feed.load_stats()
+        self.assertIn("h", stats["1"])
+        self.assertNotIn("h", stats["2"])
 
 
     def test_late_feed_listing_recorded_as_sighting_not_alerted(self):
@@ -378,6 +382,79 @@ class FeedStatsPersistTest(unittest.TestCase):
         self.assertEqual(self.feed.merge_stats("not json"), 0)
         self.assertEqual(self.feed.merge_stats([1, 2]), 0)
         self.assertEqual(self.feed.merge_stats({"1": {"t": 0}}), 0)
+
+
+class WarmRegionTest(unittest.TestCase):
+    """1.9.5: a region with a recent brand hit never goes dormant (night-time cap overrun)."""
+
+    def setUp(self):
+        from app import config, feed
+        self.config, self.feed = config, feed
+        self.orig = (config.FEED_DORMANT_FRESH_MAX, config.FEED_DORMANT_REVISIT_SEC, config.FEED_WARM_SEC)
+        config.FEED_DORMANT_FRESH_MAX = 4
+        config.FEED_DORMANT_REVISIT_SEC = 3600
+        config.FEED_WARM_SEC = 86400
+
+    def tearDown(self):
+        (self.config.FEED_DORMANT_FRESH_MAX, self.config.FEED_DORMANT_REVISIT_SEC,
+         self.config.FEED_WARM_SEC) = self.orig
+        self.feed._regions = None
+
+    def test_warm_region_stays_under_ceiling(self):
+        ceiling = self.config.feed_revisit_ceiling()
+        self.assertEqual(self.feed.revisit_sec(0, 2), 3600)
+        self.assertEqual(self.feed.revisit_sec(0, 2, warm=True), ceiling)
+        self.assertEqual(self.feed.revisit_sec(1, 0, warm=True), 1200)
+
+    def test_is_warm_window(self):
+        now = 1_000_000.0
+        self.assertTrue(self.feed.is_warm(now - 3600, now))
+        self.assertFalse(self.feed.is_warm(now - 90000, now))
+        self.assertFalse(self.feed.is_warm(None, now))
+        self.config.FEED_WARM_SEC = 0
+        self.assertFalse(self.feed.is_warm(now - 10, now))
+
+    def test_pick_due_prefers_warm_over_quiet_at_night(self):
+        # Night: both regions have a quiet feed (f <= 4, y == 0). The one with a brand hit 5 h
+        # ago (방배동-like) is due at the ceiling; the never-hit one waits for the dormant hour.
+        self.feed._regions = [{"id": 1, "name": "quiet", "gu": "g"}, {"id": 2, "name": "warm", "gu": "g"}]
+        now = 1_000_000.0
+        stats = {"1": {"t": now - 1700, "y": 0, "f": 2},
+                 "2": {"t": now - 1600, "y": 0, "f": 2, "h": now - 5 * 3600}}
+        due = [r["id"] for r in self.feed.pick_due(stats, 1, now)]
+        self.assertEqual(due, [2])
+        self.assertEqual(self.feed.QUEUE["warm"], 1)
+        self.assertEqual(self.feed.QUEUE["dormant"], 1)
+
+
+class WarmMergeTest(unittest.TestCase):
+    """1.9.5: the brand-hit time survives imports as the max of both sides."""
+
+    @classmethod
+    def setUpClass(cls):
+        from app import config, db, feed
+        config.DATA_DIR = Path(TMP.name)
+        config.DB_PATH = Path(TMP.name) / "alert.db"
+        db.connect()
+        cls.db, cls.feed = db, feed
+
+    def setUp(self):
+        self.db.kv_set("feed_stats", "{}")
+
+    def test_h_only_seed_merges_into_live_entry(self):
+        self.feed.save_stats({"5": {"t": 2000, "y": 0, "f": 1}})
+        self.assertEqual(self.feed.merge_stats({"5": {"h": 1500}, "6": {"h": 1500}}), 1)
+        stats = self.feed.load_stats()
+        self.assertEqual(stats["5"], {"t": 2000, "y": 0, "f": 1, "h": 1500})
+        self.assertNotIn("6", stats)      # no live entry: a bare seed creates nothing
+
+    def test_newer_sweep_keeps_newer_h(self):
+        self.feed.save_stats({"5": {"t": 1000, "y": 0, "f": 1, "h": 900}})
+        self.feed.merge_stats({"5": {"t": 2000, "y": 0, "f": 0}})
+        self.assertEqual(self.feed.load_stats()["5"]["h"], 900)
+        self.feed.merge_stats({"5": {"t": 1500, "h": 1800}})
+        self.assertEqual(self.feed.load_stats()["5"], {"t": 2000, "y": 0, "f": 0, "h": 1800})
+
 
 if __name__ == "__main__":
     unittest.main()

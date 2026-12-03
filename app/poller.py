@@ -526,6 +526,12 @@ def run_cycle() -> dict[str, Any]:
                 # produced may already be older than the 30-minute alert window).
                 y = max(int(region_hits.get(rid, 0)), int(prev.get("y") or 0) - 1, 0)
                 entry = {"t": swept_at, "y": y}
+                # Last sweep with a brand hit: keeps the region off the dormant tier for
+                # FEED_WARM_SEC (1.9.5, feed.is_warm).
+                if region_hits.get(rid):
+                    entry["h"] = swept_at
+                elif prev.get("h"):
+                    entry["h"] = prev["h"]
                 if rid in region_ok:
                     # Activity of the feed itself (any listing inside the cap): drives the dormant
                     # tier. A failed fetch keeps no "f", so it is never mistaken for dormant.
@@ -535,6 +541,11 @@ def run_cycle() -> dict[str, Any]:
             # that merged a snapshot's queue during this cycle is kept (feed.merge_stats).
             with feed.STATS_LOCK:
                 feed_stats = feed.load_stats()
+                for rid_s, entry in stamped.items():
+                    # keep a newer brand-hit time an import merged in during this cycle
+                    cur_h = (feed_stats.get(rid_s) or {}).get("h") or 0
+                    if cur_h > (entry.get("h") or 0):
+                        entry["h"] = cur_h
                 feed_stats.update(stamped)
                 feed.save_stats(feed_stats)
             STATE.feed_cursor = len(feed_stats)

@@ -24,7 +24,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "alert.db")))
 
 CUSTOMER_ID = os.environ.get("CUSTOMER_ID", "4985734")
-APP_VERSION = os.environ.get("APP_VERSION", "1.9.4")
+APP_VERSION = os.environ.get("APP_VERSION", "1.9.5")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://daangn-alert.neoworks.us").rstrip("/")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -133,6 +133,12 @@ FEED_REVISIT_SAFETY_SEC = _int("FEED_REVISIT_SAFETY_SEC", 240)
 # ceiling. 0 (default) or anything <= the ceiling disables it.
 FEED_DORMANT_FRESH_MAX = _int("FEED_DORMANT_FRESH_MAX", 0)
 FEED_DORMANT_REVISIT_SEC = _int("FEED_DORMANT_REVISIT_SEC", 0)
+# Warm regions (1.9.5): a region whose feed produced a brand hit within this many seconds is never
+# put on the dormant tier, whatever its last fresh count. At night (KST 03-07) almost every region's
+# fresh count drops to <= FEED_DORMANT_FRESH_MAX, so 6.3-6.5k of 6,545 regions went dormant and the
+# whole list ran as one round robin of 1,850-2,400 s, past the 1,800 s alert cap, Gangnam included
+# (2026-12-03 audit, task 88593e70). 0 disables the exemption.
+FEED_WARM_SEC = _int("FEED_WARM_SEC", 86400)
 
 
 def feed_revisit_ceiling() -> int:

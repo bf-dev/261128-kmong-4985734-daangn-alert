@@ -46,6 +46,9 @@ _regions_lock = threading.Lock()
 # Serialises every read-modify-write of the `feed_stats` kv row (the poller's end-of-sweep stamp
 # and a state import), so an import that lands mid-cycle is not overwritten by the cycle's copy.
 STATS_LOCK = threading.Lock()
+# Queue shape at the last pick_due (for /healthz): regions on the dormant tier, warm regions
+# (brand hit within FEED_WARM_SEC), and regions past the alert cap since their last sweep.
+QUEUE: dict[str, int] = {}
 
 
 def load_stats() -> dict[str, Any]:
@@ -81,21 +84,32 @@ def merge_stats(incoming: Any) -> int:
     taken = 0
     with STATS_LOCK:
         cur = load_stats()
+        changed = False
         for rid, entry in incoming.items():
             if not isinstance(entry, dict):
                 continue
             try:
                 t = float(entry.get("t") or 0)
+                h = float(entry.get("h") or 0)
             except (TypeError, ValueError):
                 continue
-            if t <= 0:
-                continue
             have = cur.get(str(rid))
-            if isinstance(have, dict) and float(have.get("t") or 0) >= t:
-                continue
-            cur[str(rid)] = entry
-            taken += 1
-        if taken:
+            have_t = float(have.get("t") or 0) if isinstance(have, dict) else 0.0
+            have_h = float(have.get("h") or 0) if isinstance(have, dict) else 0.0
+            if t > 0 and t > have_t:
+                new = dict(entry)
+                if have_h > h:
+                    new["h"] = int(have_h)
+                cur[str(rid)] = new
+                taken += 1
+                changed = True
+            elif h > have_h and isinstance(have, dict):
+                # The last brand-hit time is kept as the max of both sides, even when the live
+                # sweep is newer: it is what keeps a warm region off the dormant tier (1.9.5).
+                have["h"] = int(h)
+                taken += 1
+                changed = True
+        if changed:
             save_stats(cur)
     return taken
 
@@ -180,7 +194,17 @@ def fetch_region(region: dict[str, Any], timeout: int | None = None) -> list[dic
     return parse_feed_html(text)
 
 
-def revisit_sec(hits: int, fresh: int | None = None) -> int:
+def is_warm(last_hit: Any, now_ts: float | None) -> bool:
+    """True when the region's feed produced a brand hit within FEED_WARM_SEC (1.9.5)."""
+    if not config.FEED_WARM_SEC or not last_hit or now_ts is None:
+        return False
+    try:
+        return now_ts - float(last_hit) <= config.FEED_WARM_SEC
+    except (TypeError, ValueError):
+        return False
+
+
+def revisit_sec(hits: int, fresh: int | None = None, warm: bool = False) -> int:
     """How long until a region whose last feed carried `hits` brand listings is swept again.
 
     Every tier is clamped to config.feed_revisit_ceiling() (the alert cap minus a safety
@@ -201,7 +225,10 @@ def revisit_sec(hits: int, fresh: int | None = None) -> int:
         # place where a longer interval costs almost nothing, and it is what lets the complete
         # 6,545-region list fit the rate budget. Deliberately NOT clamped to the ceiling; a
         # listing found there past the cap is recorded as a late sighting (LATE_SIGHT_MAX_MIN).
-        if (fresh is not None and fresh <= config.FEED_DORMANT_FRESH_MAX
+        # A warm region (brand hit within FEED_WARM_SEC) never goes dormant: at night the fresh
+        # count of every region drops, and Gangnam was swept at the dormant round-robin pace,
+        # past the alert cap (2026-12-03).
+        if (not warm and fresh is not None and fresh <= config.FEED_DORMANT_FRESH_MAX
                 and config.FEED_DORMANT_REVISIT_SEC > config.feed_revisit_ceiling()):
             return config.FEED_DORMANT_REVISIT_SEC
     return min(tier, config.feed_revisit_ceiling())
@@ -210,7 +237,8 @@ def revisit_sec(hits: int, fresh: int | None = None) -> int:
 def pick_due(stats: dict[str, dict], count: int, now_ts: float) -> list[dict[str, Any]]:
     """The `count` regions to sweep now, most-due first.
 
-    `stats` is {region_id: {"t": last_swept_epoch, "y": brand hits in that feed}}. A region that
+    `stats` is {region_id: {"t": last_swept_epoch, "y": brand hits in that feed, "f": fresh
+    listings in it, "h": epoch of the last sweep with a brand hit}}. A region that
     was never swept is due immediately, so the first pass covers the whole country in list order;
     after that each region is due `revisit_sec(y)` after its last sweep, and the queue is sorted
     by due time. When nothing is due yet the soonest-due regions are swept anyway, so the sweep
@@ -220,14 +248,21 @@ def pick_due(stats: dict[str, dict], count: int, now_ts: float) -> list[dict[str
     if not regions or count <= 0:
         return []
     order: list[tuple[float, dict[str, Any]]] = []
+    dormant = warm = late = 0
     for r in regions:
         st = stats.get(str(r["id"]))
         if not st:
             order.append((0.0, r))
         else:
             f = st.get("f")
-            order.append((float(st.get("t") or 0)
-                          + revisit_sec(int(st.get("y") or 0), None if f is None else int(f)), r))
+            t = float(st.get("t") or 0)
+            w = is_warm(st.get("h"), now_ts)
+            rs = revisit_sec(int(st.get("y") or 0), None if f is None else int(f), w)
+            warm += w
+            dormant += rs > config.feed_revisit_ceiling()
+            late += now_ts - t > config.ALERT_MAX_AGE_SEC
+            order.append((t + rs, r))
+    QUEUE.update(dormant=dormant, warm=warm, overCap=late)
     order.sort(key=lambda x: x[0])
     due = [r for due_at, r in order if due_at <= now_ts]
     return (due or [r for _, r in order])[:count]
