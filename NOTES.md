@@ -1303,7 +1303,7 @@ listed" looked the same. They are now recorded in `sightings` (lag > 1800) when 
 
 ### Live config (env.coolify)
 
-`APP_VERSION=1.9.4`, `SEND_ASYNC=1`, `FEED_REGIONS_PER_CYCLE=200`, `FEED_DORMANT_FRESH_MAX=4` (0 until 07:52Z, see (g)),
+`APP_VERSION=1.9.4` (1.9.5 since 2026-12-03, + `FEED_WARM_SEC=86400`), `SEND_ASYNC=1`, `FEED_REGIONS_PER_CYCLE=200`, `FEED_DORMANT_FRESH_MAX=4` (0 until 07:52Z, see (g)),
 `FEED_DORMANT_REVISIT_SEC=3600`, `LATE_SIGHT_MAX_MIN=90`; unchanged `RATE_LIMIT_RPS=4.4`,
 `FETCH_WORKERS=16`, `POLL_INTERVAL_SEC=15`, `FEED_REVISIT_MAX_SEC=1560`, 4 `PROXIES`, keywords, filters,
 chat id, card format. Rollback: `env.coolify.bak-20261130T*` (1.9.3 values) + safe-deploy of 1a0ef95.
@@ -1358,3 +1358,68 @@ until 08:12, then a burst); active max 1,555 s and 0 active regions over 1,560 s
 dormant 4,071; memory peak 234 MB (282 MB right after the 07:35 import), oom 0. All 1,426 added
 regions swept (1433, 6707, 2860 included); feed alerts from them: 역곡3동 msg 3304, 안양1동 msg
 3311, 수진2동 msg 3586.
+
+## 1.9.5 (2026-12-03) six reported misses at night + warm regions (task 88593e70)
+
+The customer sent 2 links at 18:37Z (compared with the official app) and 4 more at ~18:46Z (numeric
+dbId URLs from another paid alert room). All six were posted at KST 02:37-03:29. Article pages via a KR
+egress; live DB read-only; feed and search probes 18:40-18:58Z. Scratch: `/tmp/kmong-work/4985734-missed2/`.
+
+| link | listing | dong (region id) | created Z | verdict |
+|---|---|---|---|---|
+| bnkdmp5aqtb1 | [정품] 여성 톰브라운 니트 450,000 | 서초구 방배동 (6127) | 18:22:49 | not in 방배동 feed at 18:40, not in keyword or exact-title search; 방배 cluster swept 18:17 then ~18:57 |
+| 4yt3tworchv2 | 루이비통 키폴 코믹스 한정판 4,000,000 | 강남구 삼성동 (6034) | 18:18:43 | swept 18:23:25 with 0 fresh listings, not in the feed at 18:40, not in search |
+| 1304602984 = aa26z6n8sygr | 루이비통 LV 플라워 트랙 집업 1,600,000 | 제주 이도2동 (3823) | 18:29:06 | 이도2동 feed newest item 17:23 at 18:56: never listed |
+| 1304602475 = yhxwen6awcwk | 루이비통 엠브로이더드 레인보우 맨투맨 1,650,000 | 제주 이도2동 (3823) | 18:20:55 | same seller (super7) as above, never listed |
+| 1304600577 = an9qd2v7xckg | 루이비통 쁘띠뜨 부아뜨 샤포 3,100,000 | 강남구 신사동 (382) | 17:52:52 | 신사동 swept 17:54 (1.5 min after) then 18:32 (39.6 min); not in the feed at 18:56 |
+| 1304599317 = 2s7qhqx1zsxd | 스톤아일랜드 패딩 블랙 M 600,000 | 대구 남구 대명10동 (740) | 17:37:47 | swept 18:08:28 (30.7 min, 41 s past the cap) and 18:45; never in the feed |
+
+All six: brand-new (boostedAt == createdAt), Ongoing, no price floor hit, regions in regions.json, none in
+seen / alerts / sightings. Late sightings record any feed brand find up to 90 min old, so none of them was in
+ANY region feed we swept. That part is Daangn's web listing, not fixable from the web source.
+
+### (a) Night-time sweep past the cap (fixed)
+
+The dormant tier (y == 0 and f <= FEED_DORMANT_FRESH_MAX=4) uses only the LAST sweep's fresh count. At night
+almost every feed has <= 4 listings younger than 30 min, so from the snapshots: 6,313-6,531 of 6,545 regions
+were dormant between 18Z and 22Z (KST 03-07), Gangnam and Seocho included, and the whole list ran as one
+round robin: dormant max age 1,850-2,406 s, 800-1,500 regions past 1,800 s. Region pairs above were revisited
+every 38-40 min. By day the same tier holds ~4,100 regions at the hourly pace while ~2,400 active ones stay
+<= 1,266 s.
+
+Fix: `feed_stats` entries carry `h` = epoch of the last sweep whose feed had a fresh brand hit
+(`poller.run_cycle`, `region_hits`). `feed.is_warm(h, now)` (FEED_WARM_SEC, default and env 86,400) keeps a
+region off the dormant tier. `merge_stats` keeps max(h) on both sides, including an entry that carries only
+`h` (a seed), and the poller keeps a newer `h` that an import merged in mid-cycle. `/healthz`
+`coverage.feedQueue` = {dormant, warm, overCap (regions not swept for > 30 min)}, `coverage.feedWarmSec`.
+
+Warm set seeded at deploy from the last 24 h of uploaded snapshots (any region with y > 0, h = its sweep t):
+2,955 regions (서울 735, 경기 527, 부산 257, 대구 224, ...). Model at night: 2,955/1,560 + 3,590/3,600 = 2.9
+regions/s against ~3.0-3.3 capacity; by day ~940 extra non-dormant regions, +0.34 regions/s. If `overCap`
+climbs by day, shorten FEED_WARM_SEC (env only) before anything else.
+
+### (b) Not listed on the web (not fixable here)
+
+The other room's links are the numeric dbId URL, which an id-polling scraper (or the app API) produces.
+`GET /kr/buy-sell/<dbId>/?_data=routes%2F_buy-sell-shell.kr.buy-sell.%24buy_sell_id` returns ~20 KB JSON
+(404 for an id not used yet). dbIds are sequential: ~60-85 per minute at KST 03:00 (1304599317 @17:37:47Z ->
+1304602984 @18:29:06Z) and 41,264 per hour (11.5/s) at KST 16:00 (1304270870 @07:00:01Z -> 1304312134
+@08:00:04Z). Polling every id by day needs ~2.6x our whole RATE_LIMIT_RPS 4.4 (and p3/p4 throttle by day),
+so it is only possible with a lot more KR egress. That is the real fix for this class if the owner wants it.
+
+The web keyword search now returns ~56-59 items scoped to an IP-inferred `searchRegion` (목동 from one house
+proxy), not 220-285 nationwide. Alerts via search stayed ~1/3 of all alerts every day this week, so this
+did not change today.
+
+### Deploy incidents (read before the next deploy)
+
+- Editing `scripts/safe-deploy.sh` while it runs breaks bash mid-script (it reads the file as it goes): the
+  1.9.5 deploy died with a syntax error after step 3 and the new container ran with 0 keywords until the
+  snapshot was imported by hand ~1 min later. Never touch the script during a deploy.
+- `nw-deploy env --file` only accepts a file under `/tmp/kmong-work/4985734-<name>/` or a project folder whose
+  name maps to the app; `projects/daangn-keyword-alert/` does NOT (name has no customer id). The env file now
+  lives in `/tmp/kmong-work/4985734-daangn-alert/env.coolify` (keys you change only: PATCH bulk upserts, it
+  never removes keys). safe-deploy now stops on a refused env apply instead of deploying the old env.
+- `POST /api/state/import` runs `import_state(replace=True)`: a partial payload (`"keywords": []`) DELETES all
+  keywords. To merge only `feed_stats`, post it and then re-post the full snapshot, or include the keywords.
+  Keyword ids and send_count survive the re-import (no cold-start dump).
