@@ -1423,3 +1423,65 @@ did not change today.
 - `POST /api/state/import` runs `import_state(replace=True)`: a partial payload (`"keywords": []`) DELETES all
   keywords. To merge only `feed_stats`, post it and then re-post the full snapshot, or include the keywords.
   Keyword ids and send_count survive the re-import (no cold-start dump).
+
+## 2026-12-03 19:1x-19:5xZ: id-scan discovery feasibility (task 63629c7c, read-only, nothing deployed)
+
+Question: can we find every new post by walking the numeric article id (what the other paid alert room's
+`/kr/buy-sell/<dbId>/` links suggest), and what would it cost. Probe scripts and raw results:
+`evidence/2026-12-03-idscan/` (scripts read the proxy pool and `~/.config/kmong-362959-courtauction/egress.json`
+for lanes; nothing secret is stored there). All probe traffic was <= 1 req/s per line.
+
+### (1) Fetch by id: yes, full data, including posts the web feed never lists
+
+`GET https://www.daangn.com/kr/buy-sell/<dbId>/?_data=routes%2F_buy-sell-shell.kr.buy-sell.%24buy_sell_id`
+(no redirect, no cookie) returns JSON `product` with `title, price, status, createdAt, boostedAt,
+region{name1,name2,name3,dbId}, category, seller, content, images`; 20-45 KB. Unused or deleted id: `404`, 0 bytes.
+
+- The six 12-03 misses (dbIds 1304602595 = bnkdmp5aqtb1, 1304602345 = 4yt3tworchv2, 1304602984, 1304602475,
+  1304600577, 1304599317): five answer 200 with full data (Ongoing); 1304599317 (스톤아일랜드 패딩) is now 404
+  (removed by the seller since). So posts that never appeared in any region feed or search ARE reachable by id.
+- Brand-new posts: following the head for 200 s at KST 04:15 (`watch-night1.jsonl`), 208 of 208 consecutive ids
+  became 200 within median 2.5 s, p90 7.5 s of their `createdAt` (2 polls of 404 before that on average).
+  Ids are handed out a second or two out of order (20 createdAt inversions in 208), so a scanner should stay
+  ~30-60 s behind the head and retry a 404 for ~2 min before skipping it.
+- Which IPs work: AWS Seoul (external-1, the 362959 Lightsail lanes), SK Broadband (external-6), Cloudflare WARP
+  (ICN, NRT and even SJC exits) all 200. Datacenter IPs main (Contabo JP) and the server (Oracle US) direct get
+  CloudFront `429 0 bytes` immediately. SMILESERV (external-2/8) get 429 from main but 200 from inside the
+  production container (same main-side lie as the feed, see above): all four production lines p1..p4 answered
+  200 on this path from the container.
+
+### (2) The id sequence: one national counter, buy-sell only, ~632k posts/day
+
+- Global: 208 consecutive new ids spread over 15 provinces (경기 68, 서울 52, 인천 15, 충남 15, 대구 14, ...).
+- No gaps at birth: 208/208 head ids were buy-sell posts. Gaps appear later as deletions: 5.8% 404 among ids
+  1-5 h old (34/584), 11.7% among ids ~12 h old (14/120). So a 404 just past the head means "not created yet".
+- Rate by hour (`profile24.txt`, secant search on createdAt, 12-02 19Z -> 12-03 19Z, a Wednesday):
+  KST 02-06 0.75-0.97 ids/s, 07 2.9-5.0, 08 7.5, 09-21 9.3-11.8 (11 hours >= 10/s), 22 7.7, 23 5.0, 00 2.7, 01 1.6.
+  Day total ~631,500 ids. Per-minute at the peak (KST 15:00-15:30, `profile-peakmin.txt`): 11.1-12.8 ids/s,
+  smooth, no bursts. Night sample tonight 0.92 ids/s (KST 04:15).
+
+### (3) Request rate and lines
+
+Checking every new id within 3 min means the scan must keep up with the peak, sustained for hours: ~12.8 req/s
+plus ~5% retries -> ~13.5 req/s minimum, ~16 req/s with headroom (weekend peaks, one line down).
+Per-line rate: 1.0 req/s sustained 200 s on three lanes at once (`sus-*.json`): 0 x 429, latency median
+0.4-0.5 s, ~330 kbps per line. 1 req/s was the probe ceiling (owner cap); the feed's known per-egress rate is
+0.9 req/s, and a single egress on search throttled somewhere between 1.4 and 6 req/s (2026-11-29). Planning
+number: 1 req/s per line -> **13 lines minimum, 16 recommended** for the id scan alone. The current 4 lines /
+RATE_LIMIT_RPS 4.4 are fully used by the region sweep; on their own they could cover the id scan only KST 00-07.
+
+Option B: the bot only alerts NEW posts (끌올 is excluded), which is exactly what the id scan sees, so the region
+sweep could shrink to a backup and its 4 lines join the scan: then 9-12 extra lines instead of 13-16.
+
+### (4) Cost and build
+
+- Line cost: AWS Lightsail ap-northeast-2 `nano_3_0` = **$5.00/month**, 1 public IPv4, 1 TB transfer
+  (`aws --profile jpdoll-kr lightsail get-bundles`, read 2026-12-03; the 362959 kapanet lanes are this bundle
+  running gost SOCKS5, SERVERS.tsv rows kmong-362959-egress-1..4). Traffic per line at 1 req/s 24/7 is at most
+  ~107 GB/month, far under 1 TB. 16 lines = $80/month, 12 = $60, 13 = $65. The house fleet has no spare
+  (external-3/4/5/7 offline, share one IP). WARP lanes are $0 and passed 1 req/s, but WARP exits are shared
+  Cloudflare IPs that collide and reroll (see the 362959 notes): fine as extra headroom, not as the base.
+- Build: id cursor persisted in state, scan workers on the existing RateLimiter/egress quarantine, 404 retry
+  window, JSON -> existing keyword/price filter -> alert pipeline (dedupe via seen), healthz metrics (head lag,
+  ids/s, 404 share), tests; plus provisioning N Lightsail SOCKS lanes and a measured deploy. ~2 days code +
+  1 day lanes/deploy/measurement = **~3 days**.
